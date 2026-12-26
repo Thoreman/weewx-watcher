@@ -3,7 +3,8 @@
 **Why:** WeeWX does not say when an extension is out of date, so old code stays in use unnoticed.
 
 **Goals:** check once a week; report update available / up to date / switched off / could not check;
-always log; message by Telegram once per new version. Installable by any WeeWX 5 user.
+always log; message by Telegram once per new version of anything, switched off or not, with a command
+to copy, and one reminder after a month. Installable by any WeeWX 5 user.
 
 **Never:** install or change an extension; guess a version; delay weather data; log the Telegram token.
 

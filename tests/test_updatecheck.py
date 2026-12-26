@@ -12,6 +12,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'bin', 'user'))
 import updatecheck as u  # noqa: E402
 
 GH = 'https://api.github.com/repos/'
+def refs(*names):
+    return b''.join(b'003f%s refs/tags/%s\n003f%s refs/tags/%s^{}\n' % (b'a' * 40, n.encode(), b'b' * 40, n.encode()) for n in names)
+
+
+TAGS = 'https://github.com/a/b.git/info/refs?service=git-upload-pack'
 RAW = 'https://raw.githubusercontent.com/'
 
 
@@ -37,7 +42,7 @@ def test_which_is_newer(new, old, want):
 
 
 def test_test_versions_are_never_the_latest():
-    assert u.newest(['v5.6.0b2', 'v5.5.1', 'nightly', None, '6.0-rc1']) == '5.5.1'
+    assert u.newest(['v5.6.0b2', 'v5.5.1', 'nightly', None, '6.0-rc1']) == 'v5.5.1'
     assert u.newest(['3.4.0b1']) is None
 
 
@@ -51,22 +56,67 @@ def test_installers_are_read_not_run(text, want):
 
 
 def test_the_latest_comes_from_releases_tags_or_the_installer():
-    r = 'github:a/b'
-    assert u.latest(r, web({GH + 'a/b/releases/latest': {'tag_name': 'v2.2'}, GH + 'a/b/tags?per_page=30': [{'name': '1.4'}]})) \
-        == ('2.2', 'https://github.com/a/b/releases')
-    # a tag nobody made a release for, then a repository whose tags stopped long ago
-    assert u.latest(r, web({GH + 'a/b/releases/latest': {'tag_name': 'v0.6.7'}, GH + 'a/b/tags?per_page=30': [{'name': 'v0.6.8'}]}))[0] == '0.6.8'
-    assert u.latest(r, web({GH + 'a/b/tags?per_page=30': [{'name': '0.3'}], RAW + 'a/b/HEAD/install.py': b'X(version="0.8")'}))[0] == '0.8'
-    assert u.latest(r, web({}))[0] is None
+    r, home = 'github:a/b', 'https://github.com/a/b'
+    rel, tags = GH + 'a/b/releases/latest', TAGS
+    file = home + '/releases/download/v2.2/b.zip'
+    got = u.latest(r, web({rel: {'tag_name': 'v2.2', 'assets': [{'browser_download_url': file}]}, tags: refs('1.4')}))
+    assert got == {'version': '2.2', 'page': home + '/releases/tag/v2.2', 'archive': file}
+    # a tag nobody made a release for
+    got = u.latest(r, web({rel: {'tag_name': 'v0.6.7'}, tags: refs('v0.6.8', 'v0.6.7'), RAW + 'a/b/v0.6.8/install.py': b'x'}))
+    assert got == {'version': '0.6.8', 'page': home, 'archive': home + '/archive/refs/tags/v0.6.8.zip'}
+    # tags that stopped long ago
+    got = u.latest(r, web({tags: refs('0.3'), RAW + 'a/b/HEAD/install.py': b'X(version="0.8")'}))
+    assert got == {'version': '0.8', 'page': home, 'archive': home + '/archive/HEAD.zip'}
+    assert u.latest(r, web({}))['version'] is None
+
+
+@pytest.mark.parametrize('release', [
+    {'tag_name': 'v2;reboot'}, {'tag_name': 'v2$(id)'}, {'tag_name': 'v2'},
+    {'tag_name': 'v2', 'assets': [{'browser_download_url': 'https://evil.example/b.zip'}]},
+    {'tag_name': 'v2', 'assets': [{'browser_download_url': 'https://github.com/a/b/releases/download/v2/b.zip;id'}]}])
+def test_nothing_unsafe_or_uninstallable_becomes_a_command(release):
+    got = u.latest('github:a/b', web({GH + 'a/b/releases/latest': release}))
+    assert got['version'] == '2' and got['archive'] is None
+
+
+def test_the_request_limit_is_named():
+    limit = urllib.error.HTTPError('u', 403, 'rate limit exceeded', {}, None)
+    got, = u.check([item(source='github:a/b')], web({GH + 'a/b/releases/latest': limit}))
+    assert got['state'] == u.UNKNOWN and got['retry'] and 'too many requests' in got['why']
 
 
 def test_the_latest_inside_a_zip():
-    b = io.BytesIO()
-    with zipfile.ZipFile(b, 'w') as z:
-        z.writestr('x/a.py', 'VERSION = "9"')
-        z.writestr('x/install.py', 'X(version="0.2.0")')
+    def pack(*names):
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, 'w') as z:
+            for n in names:
+                z.writestr(n, 'VERSION = "0.2.0"')
+        return b.getvalue()
     url = 'https://example.org/r/raw/HEAD/x.zip'
-    assert u.latest('zip:' + url, web({url: b.getvalue()})) == ('0.2.0', 'https://example.org/r')
+    assert u.latest('zip:' + url, web({url: pack('x/a.py', 'x/install.py')})) \
+        == {'version': '0.2.0', 'page': 'https://example.org/r', 'archive': url}
+    assert u.latest('zip:' + url, web({url: pack('a.py')}))['archive'] is None      # a module alone
+
+
+def item(**over):
+    return dict({'name': 'windy', 'version': '0.7', 'latest': '0.8', 'page': 'https://p', 'archive': 'https://a.zip', 'note': None,
+                 'used': True, 'about': 'Upload <data>', 'state': u.UPDATE}, **over)
+
+
+def test_commands():
+    assert u.command(item(), True) == ('sudo weectl extension install https://a.zip', None)
+    assert u.command(item(), False)[0] == 'weectl extension install https://a.zip'
+    for over in ({'note': 'custom code'}, {'by_hand': True}, {'archive': None}):
+        assert u.command(item(**over), True)[0] is None
+    assert u.command(item(name='WeeWX'), False)[0] == 'pip install --upgrade weewx'
+
+
+def test_messages_are_escaped_and_split():
+    one, = u.messages([item(used=False)])
+    assert 'Upload &lt;data&gt;' in one and '(switched off)' in one and '<pre>' in one and one.startswith('<b>1 WeeWX update')
+    many = u.messages([item(about='x' * 90)] * 30)
+    assert len(many) > 1 and all(len(m) < 4096 for m in many)
+    assert 'restart' not in u.messages([item(note='mine')])[0]
 
 
 @pytest.fixture
@@ -100,8 +150,8 @@ def pages(windy='0.8'):
 
 def test_a_whole_station(station):
     user, conf = station
-    lines = list(u.report(u.Checker(conf, user, '5.6.0', web(pages())).look()))
-    assert lines[0] == 'Update available: mine 1 -> 2  https://github.com/me/mine/releases'
+    lines = [l for l in u.report(u.Checker(conf, user, '5.6.0', web(pages())).look()) if not l.startswith('    ')]
+    assert lines[0] == 'Update available: mine 1 -> 2  https://github.com/me/mine/releases/tag/2'
     assert lines[1].startswith('Update available: windy 0.7 -> 0.8')
     assert lines[2].startswith('Update available, but switched off here: Belchertown 1.3.1 -> 3.2.3')
     assert lines[3] == 'Up to date: WeeWX 5.6.0, owm 0.9'
@@ -138,8 +188,8 @@ def test_the_owner_can_add_a_source_and_ignore(station):
     conf['UpdateCheck'] = {'ignore': ['Mine', 'windy'], 'extensions': {'rtcr': 'github:x/rtcr'}, 'notes': {'Rtcr': ['mine', 'be careful']}}
     got = {i['name']: i for i in u.installed(user, conf)}
     assert set(got) == {'Rtcr', 'Belchertown', 'owm'} and got['Rtcr']['source'] == 'github:x/rtcr'
-    i = dict(got['Rtcr'], state=u.UPDATE, latest='1', page='p', why=None)
-    assert 'NOTE: mine, be careful' in next(u.report([i])) and '⚠ mine, be careful' in u.message([i])
+    i = dict(got['Rtcr'], state=u.UPDATE, latest='1', page='p', why=None, archive='https://a.zip')
+    assert 'mine, be careful' in list(u.report([i]))[1] and '⚠ update by hand: mine, be careful' in u.messages([i])[0]
 
 
 def test_one_message_for_each_new_version(station, caplog):
@@ -159,7 +209,7 @@ def test_one_message_for_each_new_version(station, caplog):
     assert c.due()
     p[url] = {'ok': True, 'result': {}}
     c.run()
-    assert b'windy' in sent()[1] and b'Belchertown' not in sent()[1]
+    assert b'windy' in sent()[1] and b'Belchertown' in sent()[1]
     now[0] += u.DAY
     assert not c.due()
     now[0] += 7 * u.DAY
@@ -169,6 +219,10 @@ def test_one_message_for_each_new_version(station, caplog):
     p[RAW + 'matthewwall/weewx-windy/HEAD/install.py'] = b'X(version="0.9")'
     c.run()
     assert b'0.9' in sent()[2] and b'mine' not in sent()[2]
+    now[0] += 31 * u.DAY                     # one reminder, then quiet
+    c.run()
+    c.run()
+    assert len(sent()) == 4 and b'Still+to+update' in sent()[3]
 
 
 def test_no_network_is_not_up_to_date(station):
@@ -179,3 +233,20 @@ def test_no_network_is_not_up_to_date(station):
     assert {i['state'] for i in items} == {u.UNKNOWN}
     now[0] += u.DAY
     assert c.due()
+
+
+def test_weeks_of_silence_are_told_once(station):
+    user, conf = station
+    now, said = [1e9], []
+
+    def get(url, data=None):
+        if 'telegram' in url:
+            said.append(data)
+            return b'{"ok": true, "result": {}}'
+        raise OSError('down')
+    c = u.Checker(conf, user, '5.6.0', get, lambda: now[0])
+    c.save(c.telegram_file, {'token': 'T', 'chat': 5})
+    for days in (0, 10, 12, 1):
+        now[0] += days * u.DAY
+        c.run()
+    assert len(said) == 1 and b'No+answer+for+three+weeks' in said[0]

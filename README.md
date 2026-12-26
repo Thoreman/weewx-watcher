@@ -3,7 +3,8 @@
 Says when WeeWX or one of your installed extensions has a newer version. It checks once a week in the
 background, writes the result to the WeeWX log, and can send you a Telegram message.
 
-It never installs or changes anything. Read an extension's release notes before you update it.
+Each update comes with a command to copy. Nothing is installed or changed until you run it. An update
+replaces an extension's files, including any changes of your own, so read its release notes first.
 
 Needs WeeWX 5 and Python 3.7 or later. Nothing else to install.
 
@@ -21,6 +22,7 @@ The first check runs with the next archive record.
 With a pip install, run `python ~/weewx-data/bin/user/updatecheck.py` in WeeWX's environment instead.
 
     Update available: windy 0.7 -> 0.8  https://github.com/matthewwall/weewx-windy
+        sudo weectl extension install https://github.com/matthewwall/weewx-windy/archive/HEAD.zip
     Update available, but switched off here: Belchertown 1.3.1 -> 3.2.3  https://github.com/...
     Up to date: WeeWX 5.6.0, mqtt 0.24
     Could not check: Rtcr 0.3.7, not known where it is published
@@ -29,8 +31,9 @@ With a pip install, run `python ~/weewx-data/bin/user/updatecheck.py` in WeeWX's
 
     sudo python3 /etc/weewx/bin/user/updatecheck.py --telegram-setup
 
-It walks you through making a bot and connecting it. You get one message for each new version, and none
-for extensions that are switched off. `--telegram-test` sends a test message. To stop messages, delete
+It walks you through making a bot and connecting it. You get one message for each new version, one
+reminder if you leave it for a month, and one warning if something cannot be reached for three weeks.
+Extensions that are switched off are included, as their old code is still on your system. `--telegram-test` sends a test message. To stop messages, delete
 `updatecheck-telegram.json` from your database folder (usually `/var/lib/weewx`). That file holds the
 bot's token, so keep it private.
 
@@ -45,7 +48,7 @@ bot's token, so keep it private.
             my-extension = github:owner/repository
             other = zip:https://example.org/other.zip
         [[notes]]
-            # shown with the update, as a reminder to yourself
+            # shown instead of the command, so that you do not overwrite your own changes
             my-extension = I changed this one by hand
 
 ## For authors
