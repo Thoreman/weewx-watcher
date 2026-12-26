@@ -48,8 +48,17 @@ bot's token, so keep it private.
             # shown with the update, as a reminder to yourself
             my-extension = I changed this one by hand
 
+## For authors
+
+Say where your extension is published with one line in its `install.py`, and updatecheck will use it:
+
+    UPDATE_SOURCE = 'github:owner/repository'
+
 ## How it decides
 
+- It finds where an extension is published from, in order: your `[[extensions]]`, the extension's own
+  `UPDATE_SOURCE`, the list built into updatecheck, and a GitHub link in its installer if there is only one.
+- Files copied into `bin/user` by hand are listed, as WeeWX has no record of them.
 - Installers are read as text, never run.
 - The latest version is the highest release or tag on GitHub. If there are no releases, the version in
   the repository's `install.py` counts too. Test versions (beta, rc) are ignored.

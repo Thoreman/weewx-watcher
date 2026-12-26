@@ -108,6 +108,31 @@ def test_a_whole_station(station):
     assert lines[4:] == ['Could not check: Rtcr 0.3.7, not known where it is published']
 
 
+def test_an_extension_can_name_its_own_source_and_true_version(station):
+    user, conf = station
+    root = os.path.dirname(os.path.dirname(user))
+    os.makedirs(os.path.join(root, 'skins', 'gtown'))
+    with open(os.path.join(root, 'skins', 'gtown', 'skin.conf'), 'w') as f:
+        f.write('# skin\nSKIN_VERSION = 0.10.51\n')
+    os.makedirs(os.path.join(user, 'installer', 'gtown'))
+    with open(os.path.join(user, 'installer', 'gtown', 'install.py'), 'w') as f:
+        f.write('# https://github.com/other/thing\nUPDATE_SOURCE = "github:x/y"\nX(version="0.10.1", name="gtown")')
+    i = {i['name']: i for i in u.installed(user, conf)}['gtown']
+    assert (i['version'], i['source']) == ('0.10.51', 'github:x/y')
+    conf['UpdateCheck'] = {'extensions': {'gtown': 'github:mine/fork'}}
+    assert {i['name']: i for i in u.installed(user, conf)}['gtown']['source'] == 'github:mine/fork'
+
+
+def test_files_copied_in_by_hand_are_mentioned(station):
+    user, conf = station
+    for name in ('radiationhours', 'mine_helper', 'extensions', '__init__'):
+        open(os.path.join(user, name + '.py'), 'w').close()
+    lines = list(u.report(u.Checker(conf, user, '5.6.0', web(pages())).look()))
+    assert lines[-1] == 'Copied in by hand, so not checked: radiationhours.py'
+    conf['UpdateCheck'] = {'extensions': {'radiationhours': 'github:x/r'}}
+    assert not any(l.startswith('Copied') for l in u.report(u.Checker(conf, user, '5.6.0', web(pages())).look()))
+
+
 def test_the_owner_can_add_a_source_and_ignore(station):
     user, conf = station
     conf['UpdateCheck'] = {'ignore': ['Mine', 'windy'], 'extensions': {'rtcr': 'github:x/rtcr'}, 'notes': {'Rtcr': ['mine', 'be careful']}}

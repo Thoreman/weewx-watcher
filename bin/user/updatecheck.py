@@ -31,8 +31,10 @@ import zipfile
 VERSION = '0.1.0'
 log = logging.getLogger(__name__)
 
-# Installer name (lower case) -> (where it is published, module holding its true
-# version or None). [UpdateCheck] [[extensions]] adds to these or overrides them.
+# Installer name (lower case) -> (where it is published, what holds its true version:
+# a module, a skin's skin.conf or None). An extension can say where it is published
+# itself, with UPDATE_SOURCE = 'github:owner/repository' in its install.py, and
+# [UpdateCheck] [[extensions]] overrides both.
 KNOWN = {
     'airlink': ('github:chaunceygardiner/weewx-airlink', None),
     'belchertown': ('github:poblabs/weewx-belchertown', None),
@@ -41,6 +43,8 @@ KNOWN = {
                       '/raw/HEAD/ecowittcustom.zip', 'ecowittcustom'),
     'forecast': ('github:matthewwall/weewx-forecast', None),
     'gts': ('github:roe-dl/weewx-GTS', None),
+    'gtown': (None, 'skins/gtown/skin.conf'),
+    'gtown-api': (None, 'gtown_api'),
     'influx': ('github:matthewwall/weewx-influx', 'influx'),
     'interceptor': ('github:matthewwall/weewx-interceptor', 'interceptor'),
     'jas': ('github:bellrichm/weewx-jas', None),
@@ -142,6 +146,14 @@ def _read(path):
         return None
 
 
+def true_version(user_dir, where):
+    if where.endswith('.conf'):
+        text = _read(os.path.join(os.path.dirname(os.path.dirname(user_dir)), *where.split('/')))
+        m = re.search(r'(?mi)^\s*\w*version\s*=\s*["\']?([\w.]+)', text or '')
+        return m and m[1]
+    return read_source(_read(os.path.join(user_dir, where + '.py')) or '')[1]
+
+
 def _on(value, default=True):
     return default if value is None else str(value).strip().lower() in ('true', 'yes', 'on', '1')
 
@@ -169,17 +181,19 @@ def installed(user_dir, config):
     extra = {k.lower(): str(v) for k, v in ((config.get('UpdateCheck') or {}).get('extensions') or {}).items()}
     notes = {k.lower(): ', '.join(_list(v)) for k, v in ((config.get('UpdateCheck') or {}).get('notes') or {}).items()}
     ignore = {n.lower() for n in _list((config.get('UpdateCheck') or {}).get('ignore'))} | {'updatecheck'}
-    out, seen, base = [], set(), os.path.join(user_dir, 'installer')
+    out, seen, claimed, base = [], set(), {'__init__', 'extensions', 'updatecheck'}, os.path.join(user_dir, 'installer')
 
-    def add(name, version, modules, skins, link=None):
+    def add(name, version, modules, skins, own=None, link=None):
         key = name.lower()
         seen.add(key)
         source, module = KNOWN.get(key, (None, None))
         if module:
-            version = read_source(_read(os.path.join(user_dir, module + '.py')) or '')[1] or version
-            modules = modules | {module}
+            version = true_version(user_dir, module) or version
+            if not module.endswith('.conf'):
+                modules = modules | {module}
+        claimed.update(modules)
         if key not in ignore:
-            out.append({'name': name, 'version': plain(version), 'source': extra.get(key) or source or link,
+            out.append({'name': name, 'version': plain(version), 'source': extra.get(key) or own or source or link,
                         'used': in_use(config, modules, skins), 'note': notes.get(key)})
 
     for folder in sorted(os.listdir(base)) if os.path.isdir(base) else []:
@@ -188,15 +202,26 @@ def installed(user_dir, config):
             continue
         name, version, strings = read_source(text)
         every = '\n'.join(strings)
+        own = re.search(r'(?m)^\s*UPDATE_SOURCE\s*=\s*["\']((?:github|zip):[^"\']+)', text)
         links = {m for m in re.findall(r'github\.com/([\w.-]+/[\w.-]+)', text) if not m.lower().startswith('weewx/')}
         links = {re.sub(r'\.git$', '', m).lower(): re.sub(r'\.git$', '', m) for m in links}
         add(name or folder, version, set(re.findall(r'\bbin/user/(\w+)\.py', every)),
             set(re.findall(r'\bskins/([\w.-]+)/', every)),
-            'github:' + next(iter(links.values())) if len(links) == 1 else None)
+            own and own[1], 'github:' + next(iter(links.values())) if len(links) == 1 else None)
     # copied in by hand, so WeeWX does not list them
     for key, (_, module) in KNOWN.items():
-        if module and key not in seen and os.path.exists(os.path.join(user_dir, module + '.py')):
+        if module and not module.endswith('.conf') and key not in seen and os.path.exists(os.path.join(user_dir, module + '.py')):
             add(key, None, set(), set())
+    # and those nothing is known about: an extension's own helpers share its name
+    stems = tuple(re.sub(r'\W+', '_', n) for n in seen)
+    loose = sorted(f[:-3] for f in os.listdir(user_dir) if f.endswith('.py') and f[:-3] not in claimed
+                   and not f.lower().startswith(stems)) if os.path.isdir(user_dir) else []
+    for name in loose:
+        if name.lower() not in ignore:
+            out.append({'name': name + '.py', 'version': None, 'source': extra.get(name.lower()), 'loose': True,
+                        'used': in_use(config, {name}, set()), 'note': notes.get(name.lower())})
+            if out[-1]['source']:
+                out[-1]['version'] = plain(true_version(user_dir, name))
     return out
 
 
@@ -276,7 +301,7 @@ def report(items):
     groups = (('Update available', lambda i: i['state'] == UPDATE and i['used']),
               ('Update available, but switched off here', lambda i: i['state'] == UPDATE and not i['used']),
               ('Up to date', lambda i: i['state'] == CURRENT),
-              ('Could not check', lambda i: i['state'] == UNKNOWN))
+              ('Could not check', lambda i: i['state'] == UNKNOWN and not (i.get('loose') and not i['source'])))
     for title, wanted in groups:
         rows = [i for i in items if wanted(i)]
         if rows and title == 'Up to date':
@@ -286,6 +311,9 @@ def report(items):
                 yield '%s: %s %s' % (title, i['name'], '%s -> %s  %s' % (i['version'], i['latest'], i['page'])
                                      + ('  NOTE: ' + i['note'] if i['note'] else '')
                                      if i['state'] == UPDATE else '%s, %s' % (i['version'] or '', i['why']))
+    loose = [i['name'] for i in items if i.get('loose') and not i['source']]
+    if loose:
+        yield 'Copied in by hand, so not checked: ' + ', '.join(loose)
 
 
 # ---- telegram ---------------------------------------------------------------
