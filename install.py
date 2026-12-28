@@ -1,6 +1,8 @@
 """Installer for watcher. Copyright (C) 2026 Thoreman. GPLv3."""
 from weecfg.extension import ExtensionInstaller
 
+UPDATE_SOURCE = 'github:Thoreman/weewx-watcher'
+
 
 def loader():
     return WatcherInstaller()

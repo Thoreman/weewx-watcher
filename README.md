@@ -31,7 +31,7 @@ You need WeeWX 5 and Python 3.7 or later. There is nothing else to install.
 
 1. Install the extension and restart WeeWX:
 
-       sudo weectl extension install weewx-watcher.zip
+       sudo weectl extension install https://github.com/Thoreman/weewx-watcher/archive/HEAD.zip
        sudo systemctl restart weewx
 
 2. See what is out of date now:
@@ -47,7 +47,8 @@ After that it checks once a week in the background. The first check runs with th
 **If you installed WeeWX with pip**, leave out `sudo` for the `weectl` and `python3` commands, activate
 WeeWX's environment first, and use `~/weewx-data/bin/user/watcher.py` as the path.
 
-**To update Watcher**, install the new zip in the same way. Your settings are kept.
+**To update Watcher**, run the same two commands as in step 1. Your settings are kept. Watcher tells you about
+its own new versions too.
 
 **To remove it:**
 
