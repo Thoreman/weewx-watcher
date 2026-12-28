@@ -815,3 +815,20 @@ def test_when_to_remind(tmp_path, monkeypatch, setting, day, reminded):
     c.run()
     c.run()                                 # and only once
     assert len(sent) == 1 + reminded and ('Still to update' in sent[-1]) == reminded
+
+
+def test_watcher_checks_itself_once_it_says_where_it_is_published(station):
+    user, conf = station
+    os.makedirs(os.path.join(user, 'installer', 'watcher'))
+    path = os.path.join(user, 'installer', 'watcher', 'install.py')
+    for line, source in ('', None), ('UPDATE_SOURCE = "github:a/b"', 'github:a/b'):
+        with open(path, 'w') as f:
+            f.write(line + '\nX(version="0.5.0", name="watcher")')
+        found = {i['name']: i for i in u.installed(user, conf)}
+        assert (found['watcher']['source'] if source else found.get('watcher')) == source
+
+
+def test_setup_before_weewx_has_ever_run(tmp_path):
+    c = u.Checker({'WEEWX_ROOT': str(tmp_path)}, str(tmp_path / 'user'), '5.6.0')
+    c.save(c.way_file('ntfy'), {'topic': 'T'})
+    assert c.ways() == {'ntfy': {'topic': 'T'}}

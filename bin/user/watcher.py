@@ -285,7 +285,7 @@ def installed(user_dir, config):
     """[{name, version, source, used}] for each extension found."""
     extra = {k.lower(): str(v) for k, v in ((config.get('Watcher') or {}).get('extensions') or {}).items()}
     notes = {k.lower(): ', '.join(_list(v)) for k, v in ((config.get('Watcher') or {}).get('notes') or {}).items()}
-    ignore = {n.lower() for n in _list((config.get('Watcher') or {}).get('ignore'))} | {'watcher'}
+    ignore = {n.lower() for n in _list((config.get('Watcher') or {}).get('ignore'))}
     out, seen, claimed, base = [], set(), {'__init__', 'extensions', 'watcher'}, os.path.join(user_dir, 'installer')
 
     listed = set()
@@ -299,8 +299,9 @@ def installed(user_dir, config):
             if not module.endswith('.conf'):
                 modules = modules | {module}
         claimed.update(modules)
-        if key not in ignore:
-            out.append({'name': name, 'version': plain(version), 'source': extra.get(key) or own or source or link,
+        source = extra.get(key) or own or source or link
+        if key not in ignore and (source or key != 'watcher'):      # Watcher itself, once it is published
+            out.append({'name': name, 'version': plain(version), 'source': source,
                         'used': in_use(config, modules, skins), 'note': notes.get(key), 'true': bool(module),
                         'about': short(about), 'by_hand': key not in listed})
 
@@ -698,12 +699,18 @@ class Checker:
 
     def save(self, path, data):
         """Private, and owned like the folder, so WeeWX can read what root wrote."""
+        root = hasattr(os, 'geteuid') and os.geteuid() == 0
+        if not os.path.isdir(self.folder):      # WeeWX has not run yet
+            os.makedirs(self.folder)
+            if root:
+                own = os.stat(os.path.dirname(self.folder.rstrip('/')))
+                os.chown(self.folder, own.st_uid, own.st_gid)
         tmp = path + '.tmp'
         if os.path.exists(tmp):
             os.remove(tmp)
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as f:
             json.dump(data, f)
-        if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        if root:
             own = os.stat(self.folder)
             os.chown(tmp, own.st_uid, own.st_gid)
         os.replace(tmp, path)
@@ -1279,7 +1286,14 @@ def main():
     p.add_argument('--telegram-test', action='store_true', dest='test', help=argparse.SUPPRESS)
     a = p.parse_args()
     import configobj
-    config = configobj.ConfigObj(a.config, encoding='utf-8', file_error=True)
+    try:
+        config = configobj.ConfigObj(a.config, encoding='utf-8', file_error=True)
+    except PermissionError:
+        print('Not allowed to read %s. Run it again with sudo.' % a.config)
+        return 1
+    except OSError:
+        print('Could not read %s. Say where your weewx.conf is with --config.' % a.config)
+        return 1
     config['WEEWX_ROOT'] = os.path.join(os.path.dirname(os.path.abspath(a.config)),
                                         os.path.expanduser(str(config.get('WEEWX_ROOT') or '')))
     version = weewx.__version__ if weewx else None
@@ -1296,6 +1310,9 @@ def main():
             return test(checker)
     except RuntimeError as e:
         print(e)
+        return 1
+    except PermissionError:
+        print('Not allowed to save the settings. Run it again with sudo.')
         return 1
     print('\n'.join(report(checker.look())))
     return 0
