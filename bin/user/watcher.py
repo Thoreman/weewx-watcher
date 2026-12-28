@@ -1,18 +1,23 @@
-"""updatecheck: says when WeeWX or an installed extension has a newer version.
+"""watcher: says when WeeWX or an installed extension has a newer version or keeps failing.
 
 Checks once a week in the background, writes the result to the log and, if set
 up, sends a Telegram message the first time a new version is seen, with a command
-to copy. It never installs or changes anything itself.
+to copy. It never installs or changes anything itself. If switched on, it also
+sends the errors WeeWX and its extensions log, and says when a sensor goes quiet.
 
-    python3 updatecheck.py                    check now and print the result
-    python3 updatecheck.py --telegram-setup   connect a Telegram bot
-    python3 updatecheck.py --telegram-test    send a test message
+    python3 watcher.py                    check now and print the result
+    python3 watcher.py --telegram-setup   connect a Telegram bot
+    python3 watcher.py --telegram-test    send a test message
 
 Copyright (C) 2026 Thoreman. GPLv3, see LICENSE.
 """
 import argparse
 import ast
+import atexit
+import collections
+import contextlib
 import getpass
+import hashlib
 import html
 import io
 import json
@@ -29,13 +34,13 @@ import urllib.request
 import warnings
 import zipfile
 
-VERSION = '0.1.0'
+VERSION = '0.3.0'
 log = logging.getLogger(__name__)
 
 # Installer name (lower case) -> (where it is published, what holds its true version:
 # a module, a skin's skin.conf or None). An extension can say where it is published
 # itself, with UPDATE_SOURCE = 'github:owner/repository' in its install.py, and
-# [UpdateCheck] [[extensions]] overrides both.
+# [Watcher] [[extensions]] overrides both.
 KNOWN = {
     'airlink': ('github:chaunceygardiner/weewx-airlink', None),
     'belchertown': ('github:poblabs/weewx-belchertown', None),
@@ -71,6 +76,13 @@ DAY = 86400
 MAX_BYTES = 20_000_000
 REMIND = 30 * DAY         # once, when an update has been left
 BROKEN = 21 * DAY         # no answer for this long is worth a message
+GAP = 900                 # at least this long between messages about errors
+
+# What a station measures, by WeeWX's names. Not what is worked out from it, which
+# would say the same thing twice, nor wind direction, which is empty when it is calm.
+MEASURED = re.compile(
+    r'(out|in)(Temp|Humidity)|extra(Temp|Humid)\d+|(soil|leaf)Temp\d+|soilMoist\d+|leafWet\d+|windSpeed|rain|barometer'
+    r'|radiation|UV|luminosity|illuminance|snowDepth|pm(1_0|2_5|10_0)|co2?|no2|nh3|o3|so2|lightning_(strike_count|Batt)')
 
 
 # ---- versions ---------------------------------------------------------------
@@ -190,10 +202,10 @@ def in_use(config, modules, skins):
 
 def installed(user_dir, config):
     """[{name, version, source, used}] for each extension found."""
-    extra = {k.lower(): str(v) for k, v in ((config.get('UpdateCheck') or {}).get('extensions') or {}).items()}
-    notes = {k.lower(): ', '.join(_list(v)) for k, v in ((config.get('UpdateCheck') or {}).get('notes') or {}).items()}
-    ignore = {n.lower() for n in _list((config.get('UpdateCheck') or {}).get('ignore'))} | {'updatecheck'}
-    out, seen, claimed, base = [], set(), {'__init__', 'extensions', 'updatecheck'}, os.path.join(user_dir, 'installer')
+    extra = {k.lower(): str(v) for k, v in ((config.get('Watcher') or {}).get('extensions') or {}).items()}
+    notes = {k.lower(): ', '.join(_list(v)) for k, v in ((config.get('Watcher') or {}).get('notes') or {}).items()}
+    ignore = {n.lower() for n in _list((config.get('Watcher') or {}).get('ignore'))} | {'watcher'}
+    out, seen, claimed, base = [], set(), {'__init__', 'extensions', 'watcher'}, os.path.join(user_dir, 'installer')
 
     listed = set()
 
@@ -244,7 +256,7 @@ def installed(user_dir, config):
 # ---- what is published ------------------------------------------------------
 
 def fetch(url, data=None):
-    req = urllib.request.Request(url, data=data, headers={'User-Agent': 'weewx-updatecheck'})
+    req = urllib.request.Request(url, data=data, headers={'User-Agent': 'weewx-watcher'})
     with urllib.request.urlopen(req, timeout=20) as r:
         return r.read(MAX_BYTES)
 
@@ -425,10 +437,10 @@ class Checker:
         self.get, self.clock = get, clock
         root = str(((config.get('DatabaseTypes') or {}).get('SQLite') or {}).get('SQLITE_ROOT') or 'archive')
         self.folder = os.path.join(str(config.get('WEEWX_ROOT') or os.path.dirname(os.path.dirname(user_dir))), root)
-        self.state_file = os.path.join(self.folder, 'updatecheck.json')
-        self.telegram_file = os.path.join(self.folder, 'updatecheck-telegram.json')
+        self.state_file = os.path.join(self.folder, 'watcher.json')
+        self.telegram_file = os.path.join(self.folder, 'watcher-telegram.json')
         try:
-            days = float((config.get('UpdateCheck') or {}).get('interval_days', 7))
+            days = float((config.get('Watcher') or {}).get('interval_days', 7))
         except (TypeError, ValueError):
             days = 7
         self.interval = max(1, days) * DAY
@@ -511,24 +523,314 @@ class Checker:
         return items
 
 
+# ---- errors in the log -------------------------------------------------------
+
+def secrets(config):
+    """Every password, key and the like in weewx.conf."""
+    out = set()
+    for k, v in config.items():
+        if hasattr(v, 'items'):
+            out |= secrets(v)
+        elif re.search(r'passw|passkey|secret|token|key$|^pwd', str(k), re.I):
+            out |= {i for i in _list(v) if len(i) >= 6}
+    return out
+
+
+def clean(text, hidden=()):
+    """Without anything private: an address keeps only its site."""
+    t = ' '.join(str(text)[:2000].split())
+    for h in sorted(hidden, key=len, reverse=True):
+        t = t.replace(h, '***').replace(urllib.parse.quote(h, safe=''), '***')
+    t = re.sub(r'(\w+://)(?:[^\s/@\'"<>]*@)?([^\s/?#\'"<>]+)[^\s\'"<>]*', r'\1\2/…', t)
+    t = re.sub(r'\?[^\s\'"<>]*=[^\s\'"<>]*', '?…', t)
+    t = re.sub(r'(?i)\b((?:proxy-)?authorization|bearer)\b[\s:=]+(?:(?:bearer|basic)\s+)?[^\s,]+', r'\1 ***', t)
+    t = re.sub(r'(?i)([\w-]*(?:passw(?:or)?d|passkey|secret|token|appid|api_?key|_key|pwd)[\'"]?\s*[=:]\s*)[^\s,;&]+', r'\1***', t)
+    t = re.sub(r'\b(?=\w*\d)(?=\w*[A-Za-z])\w{20,}\b', '***', t)
+    return t if len(t) <= 300 else t[:299] + '…'
+
+
+class Errors(logging.Handler):
+    """Gathers the errors WeeWX logs, and passes on those that keep happening.
+    One that stops WeeWX is passed on at once. The rest is a few words of memory
+    for each, as this runs wherever something is logged."""
+
+    def __init__(self, checker, clock=time.time):
+        super().__init__(logging.ERROR)
+        self.checker, self.clock = checker, clock
+        section = (checker.config.get('Watcher') or {}).get('errors') or {}
+        try:
+            self.after = max(1, int(section.get('after', 10)))
+        except (TypeError, ValueError):
+            self.after = 10
+        self.ignore = [i.lower() for i in _list(section.get('ignore'))]
+        self.hidden = secrets(checker.config)
+        self.file = os.path.join(checker.folder, 'watcher-errors.json')
+        self.seen, self.last = {}, {}       # by message; by thread, for the lines that follow
+        self.told = {k: v for k, v in checker.load(self.file).items() if isinstance(v, (int, float))}
+        self.wait, self.wait_ok, self.wake = 0, True, threading.Event()
+        self.sending = threading.Lock()
+
+    def emit(self, record):
+        try:
+            if record.name == __name__:     # a message that cannot be sent is not news to send
+                return
+            text = record.getMessage()
+            if not text.strip():
+                return
+            if text[0].isspace() or text.startswith('***'):     # WeeWX's way to say more about the last one
+                e = self.last.get(record.thread)
+                if e and not e['more']:
+                    e['more'] = text.strip(' *\t\n')
+                return
+            if record.exc_info and record.exc_info[1]:
+                more = '%s: %s' % (type(record.exc_info[1]).__name__, record.exc_info[1])
+            else:
+                more = ''
+            if any(i in (record.name + ' ' + text + ' ' + more).lower() for i in self.ignore):
+                self.last.pop(record.thread, None)
+                return
+            # the same but for numbers, such as the time, is the same error
+            key = record.name + ' ' + re.sub(r'\d+', '#', re.sub(r'0x[0-9a-fA-F]+', '#', text))
+            key = hashlib.sha256(key.encode('utf-8', 'replace')).hexdigest()[:16]
+            if key not in self.seen and len(self.seen) >= 200:
+                self.seen.pop(min(self.seen, key=lambda k: self.seen[k]['times'][-1]))
+            e = self.seen.setdefault(key, {'times': collections.deque(maxlen=1000)})
+            e.update(name=record.name, text=text, more=more, fatal=record.levelno >= logging.CRITICAL)
+            e['times'].append(self.clock())
+            if len(self.last) > 50:
+                self.last.clear()
+            self.last[record.thread] = e
+            if e['fatal']:
+                self.wake.set()
+        except Exception:
+            self.handleError(record)
+
+    def due(self):
+        """[(key, error, how often in the last day)], and forgets what is over."""
+        now, out = self.clock(), []
+        self.acquire()
+        try:
+            for key, e in list(self.seen.items()):
+                while e['times'] and not now - DAY < e['times'][0] <= now + 60:
+                    e['times'].popleft()
+                told = self.told.get(key)
+                if not e['times']:
+                    del self.seen[key]
+                elif (told is None or not 0 <= now - told < DAY) and (e['fatal'] or len(e['times']) >= self.after):
+                    out.append((key, dict(e), len(e['times'])))
+        finally:
+            self.release()
+        return sorted(out, key=lambda x: (not x[1]['fatal'], -x[2]))
+
+    def message(self, due):
+        esc, out = html.escape, ['<b>%s</b>' % ('WeeWX stopped with an error' if due[0][1]['fatal'] else 'WeeWX errors')]
+        for _, e, n in due[:8]:
+            times = '' if n == 1 else ' (%s times in the last day)' % ('1000 or more' if n >= 1000 else n)
+            out.append('<b>%s</b>%s\n%s' % (esc(re.sub(r'^(user|weewx)\.', '', e['name']).replace('__main__', 'WeeWX')), times,
+                                            esc('\n'.join(clean(t, self.hidden) for t in (e['text'], e['more']) if t))))
+        if len(due) > 8:
+            out.append('And %d more, see the WeeWX log.' % (len(due) - 8))
+        return '\n\n'.join(out)
+
+    def flush_due(self):
+        """Sends what is due, all in one message, unless one was just sent."""
+        with self.sending:
+            self._flush_due()
+
+    def _flush_due(self):
+        now, due = self.clock(), self.due()
+        if not due or (0 < self.wait - now <= GAP and not (due[0][1]['fatal'] and self.wait_ok)):
+            return
+        sent = self.checker.send([self.message(due)])
+        self.wait, self.wait_ok = now + GAP, sent is True
+        if sent:
+            self.told = {k: v for k, v in self.told.items() if 0 <= now - v < DAY}
+            self.told.update((k, now) for k, _, _ in due)
+            self.checker.save(self.file, self.told)     # so that a restart does not repeat it
+
+    def last_words(self):
+        """WeeWX is exiting: what stopped it cannot wait for the thread."""
+        try:
+            if any(e['fatal'] for _, e, _ in self.due()):
+                self.flush_due()
+        except Exception:
+            pass                            # it is in the log
+
+    def work(self):
+        while True:
+            if self.wake.wait(60):
+                self.wake.clear()
+                time.sleep(2)               # for the lines that follow
+            try:
+                self.flush_due()
+            except Exception as e:
+                log.error('errors not sent: %s', type(e).__name__)
+
+
+# ---- sensors -----------------------------------------------------------------
+
+def span(seconds):
+    m = int(seconds // 60)
+    n, unit = (m, 'minute') if m < 60 else (m // 60, 'hour') if m < 2880 else (m // 1440, 'day')
+    return '%d %s%s' % (n, unit, '' if n == 1 else 's')
+
+
+class Sensors:
+    """Says when a sensor that reports regularly stops, and when it is back. It
+    goes by the station's own archive, so there is nothing to list."""
+
+    def __init__(self, checker, archive, clock=time.time):
+        """archive() gives a context with (columns, table, function to run SQL)."""
+        self.checker, self.archive, self.clock = checker, archive, clock
+        section = (checker.config.get('Watcher') or {}).get('sensors') or {}
+        self.quiet = self._minutes(section.get('quiet_minutes'), 60)
+        self.own = {k: self._minutes(v, self.quiet / 60) for k, v in (section.get('minutes') or {}).items()}
+        self.also, self.ignore = set(_list(section.get('also'))), set(_list(section.get('ignore')))
+        self.file = os.path.join(checker.folder, 'watcher-sensors.json')
+        self.told = {k: v for k, v in checker.load(self.file).items() if isinstance(v, (int, float))}
+        self.started, self.newest, self.watching, self.wait = clock(), None, None, 0
+
+    @staticmethod
+    def _minutes(value, default):
+        try:
+            return max(1, float(value)) * 60
+        except (TypeError, ValueError):
+            return default * 60
+
+    def look(self):
+        """(gone, back): {name: (when it was last heard, reading or time away)}."""
+        now, gone, back = self.clock(), {}, {}
+        with self.archive() as (columns, table, sql):
+            newest, step = (sql('SELECT dateTime, `interval` FROM %s WHERE dateTime <= ? ORDER BY dateTime DESC LIMIT 1'
+                                % table, (now + 60,)) or [(None, 5)])[0]
+            step = (step or 5) * 60
+            # no records at all: the station, not a sensor
+            if 'station' in self.told:
+                if newest and newest > self.told['station']:
+                    back['station'] = (newest, newest - self.told['station'])
+            elif now - max(newest or 0, self.started) >= max(self.quiet, 3 * step):
+                gone['station'] = (newest or self.started, None)
+            if newest is None or newest == self.newest:
+                return gone, back
+            names = [c for c in columns if re.fullmatch(r'\w+', c) and c not in self.ignore
+                     and (MEASURED.fullmatch(c) or c in self.also)]
+            if not names:
+                return gone, back
+            heard = 'CASE WHEN `%s` IS NOT NULL THEN dateTime END'
+            row = sql('SELECT COUNT(*), MIN(dateTime), %s FROM %s WHERE dateTime > ? AND dateTime <= ?' % (
+                ', '.join('COUNT(`%s`), MIN(%s), MAX(%s)' % (n, heard % n, heard % n) for n in names), table),
+                (newest - 7 * DAY, newest))[0]
+            records, start, watching = row[0], row[1], []
+            for n, count, first, last in zip(names, row[2::3], row[3::3], row[4::3]):
+                if n in self.told:
+                    # recorded time, not one stray reading
+                    if last and last > self.told[n] and self._recorded(sql, table, self.told[n], newest, n) >= min(900, 3 * step):
+                        first = sql('SELECT MIN(dateTime) FROM %s WHERE dateTime > ? AND `%s` IS NOT NULL' % (table, n),
+                                    (self.told[n],))[0][0]
+                        back[n] = (first, first - self.told[n])
+                    continue
+                # a day of data, and there at least half of the time
+                if not count or last - first < DAY - step or \
+                        count < 0.5 * records * (last - first) / max(newest - start, 1):
+                    continue
+                watching.append(n)
+                limit = max(self.own.get(n, self.quiet), 3 * step)
+                # time without any records does not count against a sensor
+                if newest - last >= limit and self._recorded(sql, table, last, newest) >= limit:
+                    gone[n] = (last, sql('SELECT `%s` FROM %s WHERE dateTime = ?' % (n, table), (last,))[0][0])
+        self.newest = newest
+        if watching != self.watching:
+            self.watching = watching
+            log.info('watching sensors: %s', ', '.join(watching) or 'none yet, a day of data is needed')
+        return gone, back
+
+    @staticmethod
+    def _recorded(sql, table, after, until, name=None):
+        return 60 * (sql('SELECT SUM(`interval`) FROM %s WHERE dateTime > ? AND dateTime <= ?%s'
+                         % (table, ' AND `%s` IS NOT NULL' % name if name else ''), (after, until))[0][0] or 0)
+
+    def round(self):
+        now = self.clock()
+        if 0 < self.wait - now <= GAP:
+            return
+        gone, back = self.look()
+        if not gone and not back:
+            return
+        parts = []
+        if gone:
+            lines = ['The whole station: no weather data for ' + span(now - gone['station'][0])] if 'station' in gone else []
+            lines += ['%s: nothing for %s, last reading %s' % (n, span(now - t), '%.4g' % v if isinstance(v, (int, float)) else v)
+                      for n, (t, v) in gone.items() if n != 'station']
+            parts.append(('Gone quiet', lines))
+        if back:
+            parts.append(('Back again', ['%s, after %s' % ('The whole station' if n == 'station' else n, span(away))
+                                         for n, (_, away) in back.items()]))
+        for title, lines in parts:
+            for line in lines:
+                log.log(logging.WARNING if title == 'Gone quiet' else logging.INFO, '%s: %s', title.lower(), line)
+        if self.checker.send(['\n\n'.join('<b>%s</b>\n%s' % (t, html.escape('\n'.join(ls))) for t, ls in parts)]) is False:
+            self.wait, self.newest = now + GAP, None        # look again then
+            return
+        self.told.update((n, t) for n, (t, _) in gone.items())
+        for n in back:
+            del self.told[n]
+        self.checker.save(self.file, self.told)
+
+    def work(self):
+        while True:
+            time.sleep(60)
+            try:
+                self.round()
+            except Exception as e:
+                log.warning('sensors not checked: %s: %s', type(e).__name__, e)
+                time.sleep(GAP)
+
+
 try:
     import weewx
+    import weewx.manager
     from weewx.engine import StdService
 except ImportError:                     # run by hand
     weewx = None
 else:
-    class UpdateCheck(StdService):
+    class Watcher(StdService):
         """Looks at the clock with each archive record; the work is done apart."""
 
         def __init__(self, engine, config_dict):
             super().__init__(engine, config_dict)
-            if not _on((config_dict.get('UpdateCheck') or {}).get('enable')):
+            if not _on((config_dict.get('Watcher') or {}).get('enable')):
                 log.info('switched off')
                 return
             self.checker = Checker(config_dict, os.path.dirname(os.path.abspath(__file__)), weewx.__version__)
             self.job, self.next_look = None, 0
             self.bind(weewx.NEW_ARCHIVE_RECORD, self.tick)
             log.info('version %s, checking every %g days', VERSION, self.checker.interval / DAY)
+            if _on(((config_dict.get('Watcher') or {}).get('errors') or {}).get('enable'), False):
+                self.watch_errors()
+            if _on(((config_dict.get('Watcher') or {}).get('sensors') or {}).get('enable'), False):
+                self.watch_sensors()
+
+        def watch_sensors(self):
+            if any(t.name == 'watcher-sensors' for t in threading.enumerate()):
+                return                      # WeeWX only restarted its engine
+            config = self.checker.config
+            binding = (config.get('StdArchive') or {}).get('data_binding', 'wx_binding')
+
+            @contextlib.contextmanager
+            def archive():                  # a connection of its own, open only while it looks
+                with weewx.manager.open_manager_with_config(config, binding) as m:
+                    yield m.sqlkeys, m.table_name, lambda sql, args=(): list(m.genSql(sql, args))
+            threading.Thread(target=Sensors(self.checker, archive).work, name='watcher-sensors', daemon=True).start()
+
+        def watch_errors(self):
+            # stays when WeeWX restarts its engine, as the reason is logged after that
+            if not any(isinstance(h, Errors) for h in logging.getLogger().handlers):
+                errors = Errors(self.checker)
+                logging.getLogger().addHandler(errors)
+                atexit.register(errors.last_words)
+                threading.Thread(target=errors.work, name='watcher-errors', daemon=True).start()
+            ready = self.checker.load(self.checker.telegram_file).get('token')
+            log.info('sending errors to Telegram' if ready else 'errors are not sent until Telegram is set up')
 
         def tick(self, _event):
             now = time.time()
@@ -536,7 +838,7 @@ else:
                 return
             self.next_look = now + 3600     # also holds back a check that keeps failing
             if self.checker.due():
-                self.job = threading.Thread(target=self.work, name='updatecheck', daemon=True)
+                self.job = threading.Thread(target=self.work, name='watcher', daemon=True)
                 self.job.start()
 
         def work(self):
@@ -596,7 +898,7 @@ def main():
             if not bot.get('token'):
                 print('Telegram is not set up, or needs sudo to read. See --telegram-setup.')
                 return 1
-            telegram(bot['token'], 'sendMessage', chat_id=bot['chat'], text='Test message from WeeWX updatecheck.')
+            telegram(bot['token'], 'sendMessage', chat_id=bot['chat'], text='Test message from WeeWX Watcher.')
             print('Sent.')
             return 0
     except RuntimeError as e:

@@ -1,15 +1,18 @@
 import io
 import json
 import logging
+import contextlib
 import os
+import sqlite3
 import sys
 import urllib.error
+import urllib.parse
 import zipfile
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'bin', 'user'))
-import updatecheck as u  # noqa: E402
+import watcher as u  # noqa: E402
 
 GH = 'https://api.github.com/repos/'
 def refs(*names):
@@ -134,7 +137,7 @@ def station(tmp_path):
     (user / 'rtcr.py').write_text('RTCR_VERSION = "0.3.7"')
     (user / 'owm.py').write_text('VERSION = "0.9"')
     (tmp_path / 'archive').mkdir()
-    conf = {'WEEWX_ROOT': str(tmp_path), 'UpdateCheck': {},
+    conf = {'WEEWX_ROOT': str(tmp_path), 'Watcher': {},
             'Engine': {'Services': {'restful_services': ['user.windy.Windy', 'user.owm.OWM'], 'report_services': 'user.rtcr.R'}},
             'StdReport': {'B': {'skin': 'Belchertown', 'enable': 'false'}}}
     return str(user), conf
@@ -169,7 +172,7 @@ def test_an_extension_can_name_its_own_source_and_true_version(station):
         f.write('# https://github.com/other/thing\nUPDATE_SOURCE = "github:x/y"\nX(version="0.10.1", name="gtown")')
     i = {i['name']: i for i in u.installed(user, conf)}['gtown']
     assert (i['version'], i['source']) == ('0.10.51', 'github:x/y')
-    conf['UpdateCheck'] = {'extensions': {'gtown': 'github:mine/fork'}}
+    conf['Watcher'] = {'extensions': {'gtown': 'github:mine/fork'}}
     assert {i['name']: i for i in u.installed(user, conf)}['gtown']['source'] == 'github:mine/fork'
 
 
@@ -179,13 +182,13 @@ def test_files_copied_in_by_hand_are_mentioned(station):
         open(os.path.join(user, name + '.py'), 'w').close()
     lines = list(u.report(u.Checker(conf, user, '5.6.0', web(pages())).look()))
     assert lines[-1] == 'Copied in by hand, so not checked: radiationhours.py'
-    conf['UpdateCheck'] = {'extensions': {'radiationhours': 'github:x/r'}}
+    conf['Watcher'] = {'extensions': {'radiationhours': 'github:x/r'}}
     assert not any(l.startswith('Copied') for l in u.report(u.Checker(conf, user, '5.6.0', web(pages())).look()))
 
 
 def test_the_owner_can_add_a_source_and_ignore(station):
     user, conf = station
-    conf['UpdateCheck'] = {'ignore': ['Mine', 'windy'], 'extensions': {'rtcr': 'github:x/rtcr'}, 'notes': {'Rtcr': ['mine', 'be careful']}}
+    conf['Watcher'] = {'ignore': ['Mine', 'windy'], 'extensions': {'rtcr': 'github:x/rtcr'}, 'notes': {'Rtcr': ['mine', 'be careful']}}
     got = {i['name']: i for i in u.installed(user, conf)}
     assert set(got) == {'Rtcr', 'Belchertown', 'owm'} and got['Rtcr']['source'] == 'github:x/rtcr'
     i = dict(got['Rtcr'], state=u.UPDATE, latest='1', page='p', why=None, archive='https://a.zip')
@@ -250,3 +253,234 @@ def test_weeks_of_silence_are_told_once(station):
         now[0] += days * u.DAY
         c.run()
     assert len(said) == 1 and b'No+answer+for+three+weeks' in said[0]
+
+
+# ---- errors -----------------------------------------------------------------
+
+@pytest.fixture
+def errors(tmp_path):
+    (tmp_path / 'archive').mkdir()
+    conf = {'WEEWX_ROOT': str(tmp_path), 'StdRESTful': {'Windy': {'api_key': 'hunter2hunter', 'station': 'X'}},
+            'Watcher': {'errors': {'enable': 'true', 'after': '3', 'ignore': ['too many', 'user.quiet']}}}
+    now, said = [1e9], []
+
+    def get(url, data=None):
+        if errors_down:
+            raise OSError('down')
+        said.append(urllib.parse.parse_qs(data.decode())['text'][0])
+        return b'{"ok": true, "result": {}}'
+    errors_down = []
+    c = u.Checker(conf, str(tmp_path / 'bin' / 'user'), '5.6.0', get, lambda: now[0])
+    c.save(c.telegram_file, {'token': 'T', 'chat': 5})
+    h = u.Errors(c, lambda: now[0])
+    h.now, h.said, h.down = now, said, errors_down
+    root = logging.getLogger()
+    root.addHandler(h)
+    yield h
+    root.removeHandler(h)
+
+
+def test_only_an_error_that_keeps_happening_is_sent(errors):
+    gt = logging.getLogger('user.gtown_json')
+    gt.error("plugin 'flood' failed: HTTP Error 503")
+    for n in range(3):
+        errors.flush_due()
+        assert not errors.said
+        gt.error("plugin 'estofex' failed at %s: timed out", n)
+        gt.warning('only a warning')
+        errors.now[0] += 1800
+    errors.flush_due()
+    assert len(errors.said) == 1 and 'estofex' in errors.said[0] and '3 times' in errors.said[0]
+    assert 'flood' not in errors.said[0] and 'warning' not in errors.said[0]
+    for _ in range(60):                     # once a day while it goes on
+        gt.error("plugin 'estofex' failed at 9: timed out")
+        errors.now[0] += 1800
+        errors.flush_due()
+    assert len(errors.said) == 2 and '47 times' in errors.said[1]
+    errors.now[0] += 2 * u.DAY
+    errors.flush_due()
+    assert len(errors.said) == 2 and not errors.seen
+
+
+def test_a_restart_does_not_repeat_it(errors):
+    log = logging.getLogger('user.a')
+    for _ in range(3):
+        log.error('no')
+    errors.flush_due()
+    again = u.Errors(errors.checker, errors.clock)
+    for _ in range(3):
+        again.emit(logging.LogRecord('user.a', logging.ERROR, '', 1, 'no', (), None))
+    again.flush_due()
+    assert len(errors.said) == 1
+
+
+def test_a_crash_is_sent_at_once_with_its_reason(errors):
+    log = logging.getLogger('__main__')
+    log.critical('Caught unrecoverable exception:')
+    for line in ("    ****  got an unexpected argument 'enable'", '    ****  Traceback:', '    ****  Exiting.'):
+        log.critical(line)
+    assert errors.wake.is_set()
+    errors.flush_due()
+    assert errors.said == ["<b>WeeWX stopped with an error</b>\n\n<b>WeeWX</b>\nCaught unrecoverable exception:\n"
+                           "got an unexpected argument &#x27;enable&#x27;"]
+
+
+def test_only_what_stopped_weewx_is_sent_on_exit(errors):
+    for _ in range(3):
+        logging.getLogger('user.a').error('no')
+    errors.last_words()
+    assert not errors.said
+    logging.getLogger('__main__').critical('stop')
+    errors.last_words()
+    errors.last_words()
+    assert len(errors.said) == 1 and 'stop' in errors.said[0]
+
+
+def test_ignored_and_own_errors_are_not_sent(errors):
+    for _ in range(5):
+        logging.getLogger('weewx.restx').error('HTTP Error 429: TOO MANY REQUESTS')
+        logging.getLogger('user.quiet').error('x')
+        u.log.error('message not sent')
+    assert not errors.seen
+
+
+def test_when_telegram_is_down_it_waits_and_tries_again(errors):
+    errors.down.append(1)
+    logging.getLogger('__main__').critical('stop')
+    errors.flush_due()
+    errors.down.clear()
+    errors.flush_due()
+    assert not errors.said
+    errors.now[0] += u.GAP + 1
+    errors.flush_due()
+    assert len(errors.said) == 1
+
+
+def test_memory_and_message_stay_small(errors):
+    for n in range(300):
+        for _ in range(3):
+            logging.getLogger('user.' + 'x' * n).error('<b>' + 'y' * 5000)
+    assert len(errors.seen) <= 200
+    errors.flush_due()
+    assert len(errors.said) == 1 and len(errors.said[0]) < 4096 and 'more, see the WeeWX log' in errors.said[0]
+
+
+@pytest.mark.parametrize('text', [
+    'failed https://me:PRIVATE@x.org/PRIVATE?appid=PRIVATE&b=1', 'with url: /data/2.5?lat=PRIVATE&lon=PRIVATE (Caused',
+    "{'passkey': 'PRIVATE'}", 'api_key=PRIVATE', 'Authorization: Bearer PRIVATE', 'token PRIVATE', 'at PRIVATE%21'])
+def test_nothing_private_is_sent(text):
+    secret = 'a1B2c3D4e5F6a7B8c9D0e1'
+    got = u.clean(text.replace('PRIVATE', secret), {secret + '!'})
+    assert secret not in got
+
+
+def test_known_secrets_and_plain_errors():
+    conf = {'A': {'B': {'password': 'swordfish', 'station': 'home'}}}
+    assert u.clean('login swordfish refused', u.secrets(conf)) == 'login *** refused'
+    for t in ("gtown-json: plugin 'river' failed: The read operation timed out", "KeyError: 'lightning_num'"):
+        assert u.clean(t) == t
+
+
+# ---- sensors ----------------------------------------------------------------
+
+class Station:
+    """Two days of records, then whatever a test adds."""
+
+    def __init__(self, folder, **options):
+        os.makedirs(os.path.join(folder, 'archive'), exist_ok=True)
+        self.now, self.said, self.up = 1.7e9, [], True
+        self.db = sqlite3.connect(':memory:')
+        self.db.execute('CREATE TABLE archive (dateTime INTEGER, `interval` INTEGER, outTemp, soilMoist1, windDir, dewpoint, odd)')
+        self.c = u.Checker({'WEEWX_ROOT': str(folder), 'Watcher': {'sensors': options}}, os.path.join(str(folder), 'bin', 'user'), '5')
+        self.c.send = lambda t: (self.said.extend(t), True)[1] if self.up else False
+        self.restart()
+
+    def restart(self):
+        self.s = u.Sensors(self.c, self.archive, lambda: self.now)
+
+    @contextlib.contextmanager
+    def archive(self):
+        yield [r[1] for r in self.db.execute('pragma table_info(archive)')], 'archive', \
+            lambda sql, args=(): self.db.execute(sql, args).fetchall()
+
+    def run(self, hours, look=True, outTemp=50.0, soilMoist1=40, windDir=None, dewpoint=None, odd=1):
+        for _ in range(round(hours * 12)):
+            self.now += 300
+            self.db.execute('INSERT INTO archive VALUES (?,5,?,?,?,?,?)', (self.now, outTemp, soilMoist1, windDir, dewpoint, odd))
+            if look:
+                self.s.round()
+
+
+def test_a_quiet_sensor_is_told_once_and_again_when_back(tmp_path):
+    s = Station(tmp_path)
+    s.run(48, dewpoint=1, windDir=9)
+    assert s.s.watching == ['outTemp', 'soilMoist1'] and not s.said
+    s.run(0.9, soilMoist1=None)
+    assert not s.said
+    s.run(5, soilMoist1=None)
+    assert s.said == ['<b>Gone quiet</b>\nsoilMoist1: nothing for 1 hour, last reading 40']
+    s.restart()
+    s.run(24 * 9, soilMoist1=None)          # longer than it looks back
+    assert len(s.said) == 1
+    s.run(0.1)
+    assert len(s.said) == 1                 # one stray reading
+    s.run(1)
+    assert s.said[1:] == ['<b>Back again</b>\nsoilMoist1, after 9 days']
+
+
+def test_sensors_that_stop_together_share_a_message(tmp_path):
+    s = Station(tmp_path, also='odd')
+    s.run(48)
+    s.run(2, outTemp=None, soilMoist1=None, odd=None)
+    assert len(s.said) == 1 and all(n + ': nothing' in s.said[0] for n in ('outTemp', 'soilMoist1', 'odd'))
+
+
+def test_the_whole_station(tmp_path):
+    s = Station(tmp_path)
+    s.run(48)
+    for _ in range(180):                    # time passes without records
+        s.now += 60
+        s.s.round()
+    assert s.said == ['<b>Gone quiet</b>\nThe whole station: no weather data for 1 hour']
+    s.run(0.25, soilMoist1=None)            # one sensor is slower to return
+    assert len(s.said) == 2 and s.said[1] == '<b>Back again</b>\nThe whole station, after 3 hours'
+
+
+def test_a_stop_of_weewx_itself_is_not_a_quiet_station(tmp_path):
+    s = Station(tmp_path)
+    s.run(48)
+    s.now += 6 * 3600
+    s.restart()
+    s.s.round()
+    s.run(0.25, soilMoist1=None)
+    assert not s.said
+
+
+def test_what_is_not_watched(tmp_path):
+    s = Station(tmp_path, ignore='outTemp')
+    s.run(12)
+    s.run(2, soilMoist1=None)               # not known for a day yet
+    assert not s.said and s.s.watching == []
+    s = Station(tmp_path)
+    for _ in range(40):                     # reports only now and then
+        s.run(0.1)
+        s.run(1.4, soilMoist1=None)
+    assert not s.said and s.s.watching == ['outTemp']
+
+
+def test_one_sensor_can_have_longer_and_a_failed_message_is_tried_again(tmp_path):
+    s = Station(tmp_path, minutes={'soilMoist1': '180'})
+    s.run(48)
+    s.run(2.8, soilMoist1=None)
+    assert not s.said
+    s.up = False
+    s.run(0.5, soilMoist1=None)
+    s.up = True
+    s.run(0.5, soilMoist1=None)
+    assert len(s.said) == 1
+
+
+def test_an_empty_archive(tmp_path):
+    s = Station(tmp_path)
+    s.s.round()
+    assert not s.said

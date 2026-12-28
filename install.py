@@ -1,19 +1,21 @@
-"""Installer for updatecheck. Copyright (C) 2026 Thoreman. GPLv3."""
+"""Installer for watcher. Copyright (C) 2026 Thoreman. GPLv3."""
 from weecfg.extension import ExtensionInstaller
 
 
 def loader():
-    return UpdateCheckInstaller()
+    return WatcherInstaller()
 
 
-class UpdateCheckInstaller(ExtensionInstaller):
+class WatcherInstaller(ExtensionInstaller):
     def __init__(self):
         super().__init__(
-            version='0.1.0',
-            name='updatecheck',
-            description='Says when WeeWX or an installed extension has a newer version.',
+            version='0.3.0',
+            name='watcher',
+            description='Says when WeeWX or an extension has a newer version or keeps failing.',
             author='Thoreman',
-            report_services='user.updatecheck.UpdateCheck',
-            config={'UpdateCheck': {'enable': 'true', 'interval_days': '7', 'ignore': '',
+            report_services='user.watcher.Watcher',
+            config={'Watcher': {'enable': 'true', 'interval_days': '7', 'ignore': '',
+                                    'errors': {'enable': 'false', 'after': '10', 'ignore': ''},
+                                'sensors': {'enable': 'false', 'quiet_minutes': '60', 'ignore': '', 'also': ''},
                                     'extensions': {}, 'notes': {}}},
-            files=[('bin/user', ['bin/user/updatecheck.py'])])
+            files=[('bin/user', ['bin/user/watcher.py'])])

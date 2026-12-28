@@ -18,4 +18,13 @@ installer's version is known to be unreliable, the version in the module itself 
 version is the highest stable one among the GitHub release and tags or, without a release, the
 repository's install.py. Test versions are ignored.
 
+**Errors (approved 2026-12-28):** optional, off by default. A handler on Python's root logger, not a log
+file: works on any system, needs no rights, and the level is known. Repeats only, at most daily, with
+private parts removed. A separate helper that could restart WeeWX and install updates from a Telegram
+button was considered and dropped as too much machinery.
+
+**Sensors (approved 2026-12-28):** optional, off by default. Learned from the station's archive with one
+summary query for each new record, so it needs no list and works with any driver and database. Time
+without records is not held against a sensor. No stuck-value alerts: humidity can stay at 100% for days.
+
 **Later:** ntfy, email.
