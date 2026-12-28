@@ -642,3 +642,176 @@ def test_an_installer_number_higher_than_every_release():
     p = web({TAGS: refs('v0.4.1', 'v0.3'), RAW + 'a/b/HEAD/install.py': b'X(version="0.31")', RAW + 'a/b/v0.4.1/install.py': b'X(version="0.31")'})
     got, = u.check([item(source='github:a/b', version='0.31')], p)
     assert got['state'] == u.UNKNOWN and '0.4.1 is out' in got['why']
+
+
+# ---- ways to send ------------------------------------------------------------
+
+UPDATE = ['<b>1 WeeWX update available</b>\n\n<b>a_b</b> 1 → 2 &lt;x&gt;\n<a href="https://e.org/?a=1&amp;b=2">Project page</a>\n<pre>run a_b</pre>']
+
+
+def sender(tmp_path, down=(), answer=b'{"id": "1", "ok": true, "result": {}}'):
+    os.makedirs(str(tmp_path / 'archive'), exist_ok=True)
+    c = u.Checker({'WEEWX_ROOT': str(tmp_path)}, str(tmp_path / 'user'), '5.6.0', clock=lambda: c.now)
+    c.now, c.sent, c.down = 1e9, [], set(down)
+
+    def get(url, data=None, headers=None):
+        if any(d in url for d in c.down):
+            raise urllib.error.HTTPError(url, 500, 'SECRET', {}, None)
+        c.sent.append((url, data, headers))
+        return answer
+    c.get = get
+    c.save(c.way_file('ntfy'), {'server': 'https://ntfy.example', 'topic': 'T', 'token': 'K'})
+    c.save(c.way_file('discord'), {'url': 'https://discord.example/SECRET'})
+    return c
+
+
+def test_each_way_gets_its_own_format(tmp_path):
+    c = sender(tmp_path)
+    c.save(c.way_file('webhook'), {'url': 'http://ha.example/hook'})
+    assert c.send(UPDATE) is True
+    got = {url.split('/')[2]: (json.loads(data), headers) for url, data, headers in c.sent}
+    body = 'a_b 1 → 2 <x>\nProject page: https://e.org/?a=1&b=2\nrun a_b'
+    assert got['ntfy.example'][0] == {'topic': 'T', 'title': '1 WeeWX update available', 'message': body}
+    assert got['ntfy.example'][1]['Authorization'] == 'Bearer K'
+    assert got['ha.example'][0] == {'title': '1 WeeWX update available', 'message': body}
+    assert got['discord.example'][0] == {'allowed_mentions': {'parse': []}, 'content':
+        '**1 WeeWX update available**\n\n**a\\_b** 1 → 2 \\<x>\n[Project page](<https://e.org/?a=1&b=2>)\n```\nrun a_b\n```'}
+
+
+def test_only_the_way_that_failed_is_tried_again(tmp_path, caplog):
+    c = sender(tmp_path, down=['discord'])
+    assert c.send(UPDATE) is True and len(c.sent) == 1
+    assert 'discord: HTTPError 500' in caplog.text and 'SECRET' not in caplog.text
+    c.resend()
+    assert len(c.sent) == 1 and c.load(c.unsent_file)
+    c.down.clear()
+    c.resend()
+    assert [url for url, *_ in c.sent][1:] == ['https://discord.example/SECRET'] and not c.load(c.unsent_file)
+    c.resend()
+    assert len(c.sent) == 2
+
+
+def test_what_waits_is_given_up_in_the_end(tmp_path):
+    c = sender(tmp_path, down=['discord'])
+    for _ in range(30):
+        c.send(UPDATE)
+    assert len(c.load(c.unsent_file)['discord']) == 20
+    c.down.clear()
+    c.sent.clear()
+    c.now += 4 * u.DAY
+    c.resend()
+    assert not c.sent and not c.load(c.unsent_file)
+
+
+def test_when_every_way_fails_the_caller_tries_again(tmp_path):
+    c = sender(tmp_path, down=['ntfy', 'discord'])
+    assert c.send(UPDATE) is False and not c.load(c.unsent_file)
+
+
+def test_a_web_page_is_not_an_ntfy_server(tmp_path):
+    c = sender(tmp_path, answer=b'<html>')
+    assert not c.deliver('ntfy', c.ways()['ntfy'], UPDATE)
+
+
+@pytest.mark.parametrize('text', ['\n\n'.join(['é→' * 300] * 20), '\n'.join(['é→' * 30] * 300), 'é→' * 9000], ids=['paragraphs', 'lines', 'one line'])
+def test_pieces_fit_and_lose_nothing(text):
+    def size(t):
+        return len(t.encode())
+    out = u.pieces([text], str, 3800, size)
+    assert all(0 < size(t) <= 3800 for t in out)
+    assert ''.join(''.join(out).split()) == ''.join(text.split())
+
+
+class Mail:
+    tls, log = True, None
+
+    def __init__(self, *a, **k):
+        Mail.log = [a]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def ehlo(self):
+        pass
+
+    def has_extn(self, _):
+        return Mail.tls
+
+    def starttls(self, context):
+        assert context.check_hostname
+        Mail.log.append('tls')
+
+    def login(self, *a):
+        Mail.log.append(a)
+
+    def send_message(self, m):
+        Mail.log.append(m)
+
+
+def test_email(monkeypatch):
+    monkeypatch.setattr(u.smtplib, 'SMTP', Mail)
+    conf = {'host': 'mail.example', 'port': '587', 'user': 'me', 'password': 'P', 'from': 'a@e.org', 'to': 'b@e.org, c@e.org'}
+    Mail.tls = True
+    u.send_email(conf, UPDATE)
+    assert Mail.log[:3] == [('mail.example', 587), 'tls', ('me', 'P')]
+    m = Mail.log[3]
+    assert m['Subject'] == '1 WeeWX update available' and m['To'] == 'b@e.org, c@e.org' and 'run a_b' in m.get_content()
+    Mail.tls = False
+    with pytest.raises(RuntimeError):       # never a password without encryption
+        u.send_email(conf, UPDATE)
+    assert len(Mail.log) == 1
+
+
+def test_a_redirect_is_not_a_delivery():
+    import http.server
+    import threading
+
+    class Moved(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(301)
+            self.send_header('Location', '/elsewhere')
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+    s = http.server.HTTPServer(('127.0.0.1', 0), Moved)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(urllib.error.HTTPError):
+            u.send_webhook({'url': 'http://127.0.0.1:%d/' % s.server_port}, UPDATE, u.fetch)
+    finally:
+        s.shutdown()
+
+
+def test_setup_saves_only_what_works(tmp_path, monkeypatch, capsys):
+    c = sender(tmp_path, down=['bad'])
+    monkeypatch.setattr(u.getpass, 'getpass', lambda _: 'https://bad.example/SECRET')
+    assert u.setup(c, 'webhook') == 1 and 'webhook' not in c.ways()
+    assert 'SECRET' not in capsys.readouterr().out
+    monkeypatch.setattr(u.getpass, 'getpass', lambda _: 'https://good.example/x')
+    assert u.setup(c, 'webhook') == 0 and c.ways()['webhook'] == {'url': 'https://good.example/x'}
+    assert u.test(c) == 0
+
+
+@pytest.mark.parametrize('setting, day, reminded', [
+    (None, 29, False), (None, 31, True), ('10', 9, False), ('10', 11, True), ('0', 400, False), ('soon', 29, False), ('soon', 31, True)])
+def test_when_to_remind(tmp_path, monkeypatch, setting, day, reminded):
+    os.makedirs(str(tmp_path / 'archive'))
+    now, sent = [1e9], []
+    config = {'WEEWX_ROOT': str(tmp_path), 'Watcher': {} if setting is None else {'remind_days': setting}}
+    c = u.Checker(config, str(tmp_path / 'user'), '5.6.0', clock=lambda: now[0])
+    monkeypatch.setattr(c, 'look', lambda: [item(state=u.UPDATE, retry=False)])
+    monkeypatch.setattr(c, 'send', lambda texts: sent.append(texts[0]) or True)
+    c.run()
+    now[0] += day * u.DAY
+    c.run()
+    c.run()                                 # and only once
+    assert len(sent) == 1 + reminded and ('Still to update' in sent[-1]) == reminded

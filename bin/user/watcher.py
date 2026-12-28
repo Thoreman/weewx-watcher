@@ -1,13 +1,13 @@
 """watcher: says when WeeWX or an installed extension has a newer version or keeps failing.
 
 Checks once a week in the background, writes the result to the log and, if set
-up, sends a Telegram message the first time a new version is seen, with a command
-to copy. It never installs or changes anything itself. If switched on, it also
+up, sends a message the first time a new version is seen, with a command to copy:
+by Telegram, email, ntfy, Discord or a webhook. It never installs or changes anything itself. If switched on, it also
 sends the errors WeeWX and its extensions log, and says when a sensor goes quiet.
 
     python3 watcher.py                    check now and print the result
-    python3 watcher.py --telegram-setup   connect a Telegram bot
-    python3 watcher.py --telegram-test    send a test message
+    python3 watcher.py --setup ntfy       set up messages: telegram, email, ntfy, discord or webhook
+    python3 watcher.py --test             send a test message by each that is set up
 
 Copyright (C) 2026 Thoreman. GPLv3, see LICENSE.
 """
@@ -16,6 +16,8 @@ import ast
 import atexit
 import collections
 import contextlib
+import email.message
+import email.utils
 import getpass
 import hashlib
 import html
@@ -24,6 +26,8 @@ import json
 import logging
 import os
 import re
+import smtplib
+import ssl
 import subprocess
 import sys
 import threading
@@ -34,7 +38,7 @@ import urllib.request
 import warnings
 import zipfile
 
-VERSION = '0.4.1'
+VERSION = '0.5.0'
 log = logging.getLogger(__name__)
 
 # Installer name (lower case) -> (where it is published, what holds its true version:
@@ -332,9 +336,17 @@ def installed(user_dir, config):
 
 # ---- what is published ------------------------------------------------------
 
-def fetch(url, data=None):
-    req = urllib.request.Request(url, data=data, headers={'User-Agent': 'weewx-watcher'})
-    with urllib.request.urlopen(req, timeout=20) as r:
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirected message would arrive empty, and look delivered."""
+    def redirect_request(self, *_):
+        return None
+
+
+def fetch(url, data=None, headers=None):
+    """With headers it is a message to deliver, which is not redirected."""
+    req = urllib.request.Request(url, data=data, headers=dict(headers or {}, **{'User-Agent': 'weewx-watcher'}))
+    go = urllib.request.build_opener(NoRedirect).open if headers else urllib.request.urlopen
+    with go(req, timeout=20) as r:
         return r.read(MAX_BYTES)
 
 
@@ -525,6 +537,129 @@ def messages(items, title=None):
     return out
 
 
+# ---- other ways to send ------------------------------------------------------
+# Messages are written in Telegram's HTML (b, a and pre only) and turned into what
+# each of these takes. Each gets its settings, the texts and a function to fetch with.
+
+def as_text(text):
+    text = re.sub(r'<a href="([^"]*)">(.*?)</a>', r'\2: \1', text)
+    return html.unescape(re.sub(r'</?(?:b|pre)>', '', text))
+
+
+def as_discord(text):
+    out, code, link = '', False, ''
+    for part in re.split(r'(<[^<>]+>)', text):
+        if part in ('<pre>', '</pre>'):
+            code = part == '<pre>'
+            out += '```\n' if code else '\n```'
+        elif part in ('<b>', '</b>'):
+            out += '**'
+        elif part.startswith('<a '):
+            link = html.unescape(part[9:-2])
+            out += '['
+        elif part == '</a>':
+            out += '](<%s>)' % link
+        else:
+            part = html.unescape(part)
+            out += part.replace('```', "'''") if code else re.sub(r'([\\`*_~|\[\]<])', r'\\\1', part)
+    return out
+
+
+def pieces(texts, convert, limit, size=len):
+    """Converted, in as few pieces as the limit allows, split between paragraphs
+    or, when one is too long by itself, between lines."""
+    out = []
+    for block in '\n\n'.join(texts).split('\n\n'):
+        block = convert(block)
+        if out and size(out[-1] + '\n\n' + block) <= limit:
+            out[-1] += '\n\n' + block
+            continue
+        while size(block) > limit:
+            n = limit
+            while size(block[:n]) > limit:
+                n -= 1
+            n = block.rfind('\n', 1, n) if block.rfind('\n', 1, n) > 0 else n
+            out.append(block[:n])
+            block = block[n:].lstrip('\n')
+        out.append(block)
+    return out
+
+
+def titled(texts):
+    """(title, the rest), as plain text."""
+    title, _, rest = as_text('\n\n'.join(texts)).partition('\n')
+    return title if 'WeeWX' in title else 'WeeWX: ' + title, rest.strip() or title
+
+
+def post(url, data, get, headers=None):
+    if not re.match(r'https?://[^/\s]', url):
+        raise RuntimeError('the address must start with http:// or https://')
+    return get(url, json.dumps(data).encode(), headers=dict(headers or {}, **{'Content-Type': 'application/json'}))
+
+
+def send_telegram(conf, texts, get):
+    for t in texts:
+        telegram(conf['token'], 'sendMessage', get, chat_id=conf['chat'], text=t, parse_mode='HTML',
+                 disable_web_page_preview='true')
+
+
+def send_ntfy(conf, texts, get):
+    title, body = titled(texts)
+    for t in pieces([body], str, 3800, lambda t: len(t.encode())):      # ntfy takes 4096 bytes
+        answer = post(conf['server'], {'topic': conf['topic'], 'title': title, 'message': t}, get,
+                      {'Authorization': 'Bearer ' + conf['token']} if conf.get('token') else None)
+        try:
+            ok = json.loads(answer).get('id')
+        except (ValueError, AttributeError):
+            ok = None
+        if not ok:
+            raise RuntimeError('that address is not an ntfy server')
+
+
+def send_discord(conf, texts, get):
+    for t in pieces(texts, as_discord, 1900):                           # Discord takes 2000
+        post(conf['url'], {'content': t, 'allowed_mentions': {'parse': []}}, get)
+
+
+def send_webhook(conf, texts, get):
+    title, body = titled(texts)
+    post(conf['url'], {'title': title, 'message': body}, get)
+
+
+def send_email(conf, texts, _get=None):
+    title, body = titled(texts)
+    m = email.message.EmailMessage()
+    m['Subject'], m['From'], m['To'] = title, conf['from'], conf['to']
+    m['Date'] = email.utils.formatdate(localtime=True)
+    m['Message-ID'] = email.utils.make_msgid(domain=conf['from'].rpartition('@')[2].strip('> ') or 'localhost')
+    m.set_content(body)
+    host, port, tls = conf['host'], int(conf['port']), ssl.create_default_context()
+    here = host in ('localhost', '127.0.0.1', '::1')
+    with smtplib.SMTP_SSL(host, port, timeout=20, context=tls) if port == 465 else smtplib.SMTP(host, port, timeout=20) as s:
+        if port != 465 and not here:
+            s.ehlo()
+            if s.has_extn('starttls'):
+                s.starttls(context=tls)
+            elif conf.get('user'):
+                raise RuntimeError('the mail server offers no encryption, so the password was not sent')
+        if conf.get('user'):
+            s.login(conf['user'], conf['password'])
+        s.send_message(m)
+
+
+WAYS = {'telegram': send_telegram, 'email': send_email, 'ntfy': send_ntfy, 'discord': send_discord, 'webhook': send_webhook}
+
+
+def reason(e):
+    """What went wrong, without the address or password an error can carry."""
+    if type(e) is RuntimeError:             # one of our own
+        return str(e)
+    if isinstance(e, urllib.error.URLError) and isinstance(e.reason, Exception):
+        e = e.reason
+    code = getattr(e, 'code', None) or getattr(e, 'smtp_code', None)
+    return type(e).__name__ + (' %d' % code if isinstance(code, int) else '')
+
+
 # ---- a round ----------------------------------------------------------------
 
 class Checker:
@@ -534,12 +669,25 @@ class Checker:
         root = str(((config.get('DatabaseTypes') or {}).get('SQLite') or {}).get('SQLITE_ROOT') or 'archive')
         self.folder = os.path.join(str(config.get('WEEWX_ROOT') or os.path.dirname(os.path.dirname(user_dir))), root)
         self.state_file = os.path.join(self.folder, 'watcher.json')
-        self.telegram_file = os.path.join(self.folder, 'watcher-telegram.json')
+        self.telegram_file = self.way_file('telegram')
+        self.unsent_file, self.unsent_lock = os.path.join(self.folder, 'watcher-unsent.json'), threading.Lock()
         try:
             days = float((config.get('Watcher') or {}).get('interval_days', 7))
         except (TypeError, ValueError):
             days = 7
         self.interval = max(1, days) * DAY
+        try:
+            self.remind = max(0, float((config.get('Watcher') or {}).get('remind_days', REMIND / DAY))) * DAY
+        except (TypeError, ValueError):
+            self.remind = REMIND
+
+    def way_file(self, name):
+        return os.path.join(self.folder, 'watcher-%s.json' % name)
+
+    def ways(self):
+        """{name: settings} of what is set up."""
+        found = {n: self.load(self.way_file(n)) for n in WAYS}
+        return {n: conf for n, conf in found.items() if conf}
 
     def load(self, path):
         try:
@@ -570,22 +718,44 @@ class Checker:
         return check([weewx] + installed(self.user_dir, self.config), self.get)
 
     def send(self, texts):
-        """True when delivered, None when Telegram is not set up."""
-        bot = self.load(self.telegram_file)
-        if not bot.get('token'):
-            return None
+        """True when delivered, None when nothing is set up. When it arrives one
+        way but not another, the other is tried again later by itself."""
+        ways = self.ways()
+        failed = [n for n, conf in ways.items() if not self.deliver(n, conf, texts)]
+        if ways and len(failed) == len(ways):
+            return False                    # the caller tries again
+        if failed:
+            with self.unsent_lock:
+                unsent = self.load(self.unsent_file)
+                for n in failed:
+                    unsent[n] = ((unsent.get(n) or []) + [{'at': self.clock(), 'texts': texts}])[-20:]
+                self.save(self.unsent_file, unsent)
+        return True if ways else None
+
+    def deliver(self, name, conf, texts):
         try:
-            for t in texts:
-                telegram(bot['token'], 'sendMessage', self.get, chat_id=bot['chat'], text=t, parse_mode='HTML',
-                         disable_web_page_preview='true')
+            WAYS[name](conf, texts, self.get)
             return True
         except Exception as e:
-            log.error('message not sent: %s', e)
+            log.error('message not sent by %s: %s', name, reason(e))
             return False
+
+    def resend(self):
+        """What one of the ways missed. Given up after three days."""
+        ways = self.ways()
+        for name, waiting in self.load(self.unsent_file).items():
+            for m in waiting:
+                fresh = name in ways and 0 <= self.clock() - m['at'] < 3 * DAY
+                if fresh and not self.deliver(name, ways[name], m['texts']):
+                    break
+                with self.unsent_lock:      # more may have been added meanwhile
+                    unsent = self.load(self.unsent_file)
+                    unsent[name] = [x for x in unsent.get(name) or [] if x != m]
+                    self.save(self.unsent_file, {n: v for n, v in unsent.items() if v})
 
     def run(self):
         """Check, log, and message: once for a new version, once more if it is
-        left for a month, and once when something cannot be reached for weeks."""
+        left for a month (remind_days), and once when something cannot be reached for weeks."""
         state, now = self.load(self.state_file), self.clock()
         told, silent = ({k: v for k, v in (state.get(n) or {}).items() if isinstance(v, dict)} for n in ('told', 'silent'))
         items = self.look()
@@ -593,8 +763,8 @@ class Checker:
             log.log(logging.WARNING if line.startswith('Update available') else logging.INFO, line)
         due = [i for i in items if i['state'] == UPDATE]
         fresh = [i for i in due if told.get(i['name'], {}).get('version') != i['latest']]
-        late = [i for i in due if i not in fresh and not told[i['name']].get('reminded')
-                and now - told[i['name']].get('at', now) >= REMIND]
+        late = [i for i in due if self.remind and i not in fresh and not told[i['name']].get('reminded')
+                and now - told[i['name']].get('at', now) >= self.remind]
         silent = {i['name']: silent.get(i['name']) or {'since': now} for i in items if i['retry']}
         lost = [n for n, v in silent.items() if not v.get('told') and now - v['since'] >= BROKEN]
         sent = []
@@ -977,21 +1147,23 @@ else:
                 logging.getLogger().addHandler(errors)
                 atexit.register(errors.last_words)
                 threading.Thread(target=errors.work, name='watcher-errors', daemon=True).start()
-            ready = self.checker.load(self.checker.telegram_file).get('token')
-            log.info('sending errors to Telegram' if ready else 'errors are not sent until Telegram is set up')
+            ways = ', '.join(self.checker.ways())
+            log.info('sending errors by ' + ways if ways else 'errors are not sent until messages are set up, see --setup')
 
         def tick(self, _event):
             now = time.time()
             if now < self.next_look or (self.job and self.job.is_alive()):
                 return
             self.next_look = now + 3600     # also holds back a check that keeps failing
-            if self.checker.due():
+            if self.checker.due() or self.checker.load(self.checker.unsent_file):
                 self.job = threading.Thread(target=self.work, name='watcher', daemon=True)
                 self.job.start()
 
         def work(self):
             try:
-                self.checker.run()
+                self.checker.resend()
+                if self.checker.due():
+                    self.checker.run()
             except Exception:
                 log.exception('check failed')
 
@@ -1020,12 +1192,91 @@ def setup_telegram(checker):
     return 1
 
 
+def ask(question, default=''):
+    return input('%s%s: ' % (question, ' [%s]' % default if default else '')).strip() or default
+
+
+def ask_ntfy(_config):
+    print('ntfy sends to your phone, free and without an account. On ntfy.sh, anyone who knows\n'
+          'the topic can read it, so keep the random one, or use a server of your own.')
+    server = ask('Server', 'https://ntfy.sh').rstrip('/')
+    topic = ask('Topic', 'weewx-' + os.urandom(8).hex())
+    token = getpass.getpass('Access token, if the server needs one (not shown): ').strip()
+    print('In the ntfy app, subscribe to %s%s' % (topic, '' if server == 'https://ntfy.sh' else ' on ' + server))
+    return {'server': server, 'topic': topic, 'token': token}
+
+
+def ask_discord(_config):
+    print('In Discord, open the settings of a channel: Integrations, Webhooks, New Webhook, Copy Webhook URL.')
+    return {'url': getpass.getpass('Paste it here (not shown): ').strip()}
+
+
+def ask_webhook(_config):
+    print('Watcher will POST {"title": ..., "message": ...} as JSON to this address.\n'
+          'For Home Assistant, make an automation with a webhook trigger and use its address.')
+    return {'url': getpass.getpass('Address (not shown): ').strip()}
+
+
+def ask_email(config):
+    # WeeWX's alarm example keeps the same details
+    old = config.get('Alarm') or {}
+    host, _, port = str(old.get('smtp_host') or '').partition(':')
+    print('Use the details your email provider gives for sending. Gmail and some others need an app password.')
+    out = {'host': ask('Mail server, such as smtp.gmail.com', host), 'port': ask('Port', port or '587')}
+    if not out['host'] or not out['port'].isdigit():
+        raise RuntimeError('a mail server and a port number are needed')
+    out['user'] = ask('User name, empty if none is needed', str(old.get('smtp_user') or ''))
+    out['password'] = getpass.getpass('Password (not shown): ') if out['user'] else ''
+    out['from'] = ask('From address', str(old.get('from') or (out['user'] if '@' in out['user'] else '')))
+    out['to'] = ask('To address', ', '.join(_list(old.get('mailto'))) or out['from'])
+    if '@' not in out['from'] or '@' not in out['to']:
+        raise RuntimeError('a from and a to address are needed')
+    return out
+
+
+ASK = {'email': ask_email, 'ntfy': ask_ntfy, 'discord': ask_discord, 'webhook': ask_webhook}
+TEST = ['<b>Test message from WeeWX Watcher</b>\n\nWeeWX messages will arrive here.']
+
+
+def setup(checker, name):
+    if name == 'telegram':
+        return setup_telegram(checker)
+    conf = ASK[name](checker.config)
+    try:
+        WAYS[name](conf, TEST, checker.get)
+    except Exception as e:
+        print('That did not work: %s. Nothing was saved.' % reason(e))
+        return 1
+    checker.save(checker.way_file(name), conf)
+    # look again within the hour, so what is already out of date is sent
+    checker.save(checker.state_file, dict(checker.load(checker.state_file), next=0))
+    print('A test message was sent and the settings are saved. If it does not arrive, run --setup %s again.' % name)
+    return 0
+
+
+def test(checker):
+    ways, bad = checker.ways(), 0
+    if not ways:
+        print('Nothing is set up, or it needs sudo to read. See --setup.')
+        return 1
+    for name, conf in ways.items():
+        try:
+            WAYS[name](conf, TEST, checker.get)
+            print('%s: sent' % name)
+        except Exception as e:
+            bad = 1
+            print('%s: not sent, %s' % (name, reason(e)))
+    return bad
+
+
 def main():
     p = argparse.ArgumentParser(description='Says when WeeWX or an installed extension has a newer version.')
     p.add_argument('--config', default='/etc/weewx/weewx.conf' if os.path.exists('/etc/weewx/weewx.conf')
                    else os.path.expanduser('~/weewx-data/weewx.conf'))
-    p.add_argument('--telegram-setup', action='store_true')
-    p.add_argument('--telegram-test', action='store_true')
+    p.add_argument('--setup', choices=list(WAYS), help='set up a way to get messages')
+    p.add_argument('--test', action='store_true', help='send a test message by each that is set up')
+    p.add_argument('--telegram-setup', action='store_const', const='telegram', dest='setup', help=argparse.SUPPRESS)
+    p.add_argument('--telegram-test', action='store_true', dest='test', help=argparse.SUPPRESS)
     a = p.parse_args()
     import configobj
     config = configobj.ConfigObj(a.config, encoding='utf-8', file_error=True)
@@ -1039,16 +1290,10 @@ def main():
             pass
     checker = Checker(config, os.path.dirname(os.path.abspath(__file__)), version)
     try:
-        if a.telegram_setup:
-            return setup_telegram(checker)
-        if a.telegram_test:
-            bot = checker.load(checker.telegram_file)
-            if not bot.get('token'):
-                print('Telegram is not set up, or needs sudo to read. See --telegram-setup.')
-                return 1
-            telegram(bot['token'], 'sendMessage', chat_id=bot['chat'], text='Test message from WeeWX Watcher.')
-            print('Sent.')
-            return 0
+        if a.setup:
+            return setup(checker, a.setup)
+        if a.test:
+            return test(checker)
     except RuntimeError as e:
         print(e)
         return 1

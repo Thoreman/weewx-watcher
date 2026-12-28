@@ -27,4 +27,7 @@ button was considered and dropped as too much machinery.
 summary query for each new record, so it needs no list and works with any driver and database. Time
 without records is not held against a sensor. No stuck-value alerts: humidity can stay at 100% for days.
 
-**Later:** ntfy, email.
+**Messages (approved 2026-12-28):** Telegram, email, ntfy, Discord and a general webhook, all behind one
+`send()`. Settings are in a private file for each, not in weewx.conf, which people share when asking for
+help. It counts as sent once one way worked; the others are queued and tried again hourly for three days.
+Apprise was left out, as it would be something else to install.
