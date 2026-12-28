@@ -389,7 +389,7 @@ class Station:
 
     def __init__(self, folder, **options):
         os.makedirs(os.path.join(folder, 'archive'), exist_ok=True)
-        self.now, self.said, self.up = 1.7e9, [], True
+        self.now, self.mono, self.said, self.up = 1.7e9, None, [], True
         self.db = sqlite3.connect(':memory:')
         self.db.execute('CREATE TABLE archive (dateTime INTEGER, `interval` INTEGER, outTemp, soilMoist1, windDir, dewpoint, odd)')
         self.c = u.Checker({'WEEWX_ROOT': str(folder), 'Watcher': {'sensors': options}}, os.path.join(str(folder), 'bin', 'user'), '5')
@@ -397,7 +397,7 @@ class Station:
         self.restart()
 
     def restart(self):
-        self.s = u.Sensors(self.c, self.archive, lambda: self.now)
+        self.s = u.Sensors(self.c, self.archive, lambda: self.now, lambda: self.now if self.mono is None else self.mono)
 
     @contextlib.contextmanager
     def archive(self):
@@ -538,3 +538,107 @@ def test_a_download_cannot_lead_to_another_repository():
     url = 'https://github.com/a/b/releases/download/../../../../evil/r/archive/HEAD.zip'
     got = u.latest('github:a/b', web({GH + 'a/b/releases/latest': {'tag_name': 'v2', 'assets': [{'browser_download_url': url}]}}))
     assert 'evil' not in str(got)
+
+
+# ---- found in review, 2026-12-28 ----------------------------------------------
+
+def test_a_log_format_in_weewx_conf_is_no_obstacle():
+    configobj = pytest.importorskip('configobj')
+    conf = configobj.ConfigObj(['[Logging]', 'format = "%(asctime)s %(levelname)s"', '[X]', 'password = sword%(fish)s'])
+    assert 'sword%(fish)s' in u.secrets(conf)
+
+
+@pytest.mark.parametrize('conf, text', [
+    ({'password': 'ab1cd'}, 'login failed with ab1cd'), ({'passphrase': 'open sesame'}, 'bad open sesame here'),
+    ({'pass': 'xyzzy1'}, 'xyzzy1'), ({'password': ['one', 'two three']}, 'login one,two three refused'),
+    ({}, "{'password': 'one two three'}"), ({}, 'ftp://u:one/two@host/x'), ({}, 'https://x.org/p?u=me@y.org&key=one')])
+def test_no_part_of_a_password_is_sent(conf, text):
+    got = u.clean(text, u.secrets(conf))
+    assert not any(w in got for w in ('ab1cd', 'sesame', 'xyzzy1', 'one', 'two', 'three')), got
+
+
+def test_a_short_password_does_not_spoil_other_words():
+    assert u.clean('category cat', u.secrets({'password': 'cat'})) == 'category ***'
+
+
+def test_many_long_errors_still_fit_in_a_message(errors):
+    for n in range(12):
+        for _ in range(3):
+            logging.getLogger('user.' + 'abcdefghijkl'[n]).error('"<&>\' ' * 100)
+            logging.getLogger('user.' + 'abcdefghijkl'[n]).error('    ****  ' + '"<&>\' ' * 100)
+    errors.flush_due()
+    assert len(errors.said) == 1 and len(errors.said[0]) < 4096 and 'more, see the WeeWX log' in errors.said[0]
+
+
+def crash(*lines):
+    logging.getLogger('__main__').critical(lines[0])
+    for line in lines[1:]:
+        logging.getLogger('__main__').critical('    ****  ' + line)
+
+
+def test_a_second_crash_with_another_cause_is_told(errors):
+    crash('Caught unrecoverable exception:', "KeyError: 'a'", 'Exiting.')
+    errors.flush_due()
+    errors.now[0] += 3600
+    crash('Caught unrecoverable exception:', "KeyError: 'a'", 'Exiting.')
+    errors.flush_due()
+    assert len(errors.said) == 1
+    crash('Caught unrecoverable exception:', 'TypeError: b', 'Exiting.')
+    errors.flush_due()
+    assert len(errors.said) == 2 and 'TypeError' in errors.said[1]
+
+
+def test_stopped_is_only_said_when_it_stopped(errors):
+    crash('Database OperationalError exception: locked', 'Waiting 2 minutes then retrying...')
+    errors.flush_due()
+    assert 'stopped' not in errors.said[0] and 'then retrying' in errors.said[0]
+    crash('Keyboard interrupt.')
+    errors.last_words()
+    assert len(errors.said) == 1
+
+
+def test_ignore_reads_the_lines_that_follow_too(errors):
+    errors.ignore.append('connection refused')
+    for _ in range(4):
+        logging.getLogger('weewx.reportengine').error("Caught unrecoverable exception in generator 'X'")
+        logging.getLogger('weewx.reportengine').error('        ****  [Errno 111] Connection refused')
+        logging.getLogger('weewx.reportengine').error('        ****  Generator terminated')
+    errors.flush_due()
+    assert not errors.said and not errors.seen
+
+
+def test_a_clock_put_right_is_not_a_quiet_station(tmp_path):
+    s = Station(tmp_path)
+    s.run(48)
+    s.mono = s.now
+    s.restart()
+    s.s.round()
+    s.now += 5 * 3600                       # the clock jumps, a minute passes
+    s.mono += 60
+    s.s.round()
+    assert not s.said
+
+
+def test_a_sensor_is_watched_as_soon_as_it_is_back(tmp_path):
+    s = Station(tmp_path)
+    s.run(24 * 7)
+    s.run(24 * 5, soilMoist1=None)
+    s.run(3)
+    assert len(s.said) == 2
+    s.restart()
+    s.run(2, soilMoist1=None)
+    assert len(s.said) == 3 and 'soilMoist1: nothing' in s.said[2]
+
+
+@pytest.mark.parametrize('new, old, want', [
+    ('0.1.0a28', '0.1.0a27', True), ('0.1.0a27', '0.1.0a28', False), ('0.9b3', '0.9b2', True), ('1.0b1', '1.0a9', True),
+    ('1.0rc1', '1.0b9', True), ('1.0-rc02a', '1.0-rc02a', False), ('1.0a10', '1.0a9', True),
+    ('2.1.0', '2.02', True), ('2.0.3', '2.02', True), ('0.10', '0.09', True), ('1.00', '1.0', False)])
+def test_order_of_test_versions_and_leading_zeros(new, old, want):
+    assert u.is_newer(new, old) is want
+
+
+def test_an_installer_number_higher_than_every_release():
+    p = web({TAGS: refs('v0.4.1', 'v0.3'), RAW + 'a/b/HEAD/install.py': b'X(version="0.31")', RAW + 'a/b/v0.4.1/install.py': b'X(version="0.31")'})
+    got, = u.check([item(source='github:a/b', version='0.31')], p)
+    assert got['state'] == u.UNKNOWN and '0.4.1 is out' in got['why']

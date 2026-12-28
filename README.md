@@ -45,11 +45,12 @@ also get the errors that WeeWX and your extensions log.
 
 - An error is sent once it has happened ten times within a day (`after`), so a brief failed
   download stays quiet. While it goes on you get one message a day, with a count.
-- An error that stops WeeWX is sent straight away if possible, but WeeWX may be gone before it is.
+- A serious error, such as one that stops WeeWX, is sent straight away if possible, but WeeWX may be gone before it is.
   This cannot replace something outside WeeWX that watches whether it is running.
 - `ignore` takes parts of messages, or names from the log such as `user.windy`, separated by commas.
 - Passwords and keys from `weewx.conf`, and all of a web address after the site's name, are left out.
-  Other text is sent as it was logged.
+  Other text is sent as it was logged, so an extension that logs something private in its own way can
+  still reveal it to your chat.
 - Only errors count, not warnings, and only those logged after Watcher has started.
 
 ## Sensors that go quiet
@@ -94,7 +95,7 @@ low batteries, stuck values, backup sensors or a heartbeat.
             # shown instead of the command, so that you do not overwrite your own changes
             my-extension = I changed this one by hand
 
-The list built into Watcher covers WeeWX and 90 extensions. Others work too, see How it decides.
+The list built into Watcher covers WeeWX and 89 extensions. Others work too, see How it decides.
 
 ## For authors
 

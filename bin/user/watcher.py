@@ -34,7 +34,7 @@ import urllib.request
 import warnings
 import zipfile
 
-VERSION = '0.4.0'
+VERSION = '0.4.1'
 log = logging.getLogger(__name__)
 
 # Installer name (lower case) -> (where it is published, what holds its true version:
@@ -62,7 +62,6 @@ KNOWN = {
     'ecowittcustom': ('zip:https://github.com/WernerKr/Ecowitt-or-DAVIS-stations-and-Season-skin'
                       '/raw/HEAD/ecowittcustom.zip', 'ecowittcustom'),
     'envoy': ('github:matthewwall/weewx-envoy', None),
-    'filepile': ('github:tkeffer/filepile', None),
     'foobot': ('github:matthewwall/weewx-foobot', None),
     'forecast': ('github:matthewwall/weewx-forecast', None),
     'gopher': ('github:boosterl/weewx-gopher', None),
@@ -157,14 +156,15 @@ MEASURED = re.compile(
 # ---- versions ---------------------------------------------------------------
 
 def parse(text):
-    """'weewx-belchertown-3.2.3' -> ((3, 2, 3), stable), or None."""
-    m = re.search(r'(?<![\d.])(\d+(?:\.\d+)*)[-_.]?(a|b|rc|alpha|beta|dev|pre)?', str(text or ''), re.I)
+    """'weewx-belchertown-3.2.3' -> ((3, 2, 3), stable, which test version), or None."""
+    m = re.search(r'(?<![\d.])(\d+(?:\.\d+)*)(?:[-_.]?(alpha|beta|dev|pre|rc|a|b)[-_.]?(\d*))?', str(text or ''), re.I)
     if not m or len(m[0]) > 30:
         return None
-    parts = [int(p) for p in m[1].split('.')]
+    parts = [int(n) for p in m[1].split('.') for n in re.findall(r'^0(?=\d)|\d+', p)]     # 2.02 is before 2.1
     while len(parts) > 1 and parts[-1] == 0:        # 2.0 is 2
         parts.pop()
-    return tuple(parts), not m[2]
+    kind = (m[2] or '').lower()
+    return tuple(parts), not kind, ({'dev': 0, 'a': 1, 'b': 2}.get(kind[:3] if kind == 'dev' else kind[:1], 3), int(m[3] or 0)) if kind else ()
 
 
 def plain(text):
@@ -182,7 +182,7 @@ def newest(versions):
 def is_newer(latest, installed):
     a, b = parse(latest), parse(installed)
     # a final release follows its own test versions
-    return a[0] > b[0] or (a[0] == b[0] and a[1] and not b[1])
+    return (a[0], a[1], a[2]) > (b[0], b[1], b[2])
 
 
 # ---- reading files, never running them --------------------------------------
@@ -364,6 +364,12 @@ def latest(source, get=fetch):
         best = newest([release.get('tag_name')] + tags + [head])
         if best is None and parse(head):        # its author offers nothing but a test version
             best = head
+        # a number in the installer that no release bears says nothing
+        tagged = newest(tags) if best == head and head not in tags else None
+        if tagged and parse(tagged) != parse(head):
+            old = read_source((_maybe(get, raw % tagged) or b'').decode('utf-8', 'replace'))[1] if re.fullmatch(r'[\w.+-]{1,60}', tagged) else None
+            if old and parse(old) == parse(head):
+                best = tagged
         if best is None:
             return {'version': None, 'page': page, 'archive': None}
         out, at = {'version': plain(best), 'page': page, 'archive': None}, 'HEAD'
@@ -383,7 +389,7 @@ def latest(source, get=fetch):
             if text is None and '/archive/' in (out['archive'] or ''):
                 out['archive'] = None       # not laid out for weectl
             says = read_source((text or b'').decode('utf-8', 'replace'))[1]
-            if parse(says) and is_newer(best, says):
+            if parse(says) and parse(best) != parse(says):
                 out['installer'] = plain(says)      # its author forgot to raise it
         return out
     if kind == 'zip' and re.fullmatch(r'https://[\w./+%~-]+', where):
@@ -446,8 +452,9 @@ def check(items, get=fetch):
                 i['why'] = 'no version published'
             elif not parse(i['version']):
                 i['why'] = 'installed version not known; latest is ' + i['latest']
-            elif got.get('installer') and not i.get('true') and is_newer(i['latest'], i['version']) \
-                    and not is_newer(got['installer'], i['version']):
+            elif got.get('installer') and not i.get('true') and (
+                    parse(got['installer']) == parse(i['version'])
+                    or is_newer(i['latest'], i['version']) and not is_newer(got['installer'], i['version'])):
                 # it would say so for ever, also after updating
                 i['why'] = '%s is out, but its installer still says %s, so there is no telling which you have' % (
                     i['latest'], got['installer'])
@@ -617,11 +624,14 @@ class Checker:
 def secrets(config):
     """Every password, key and the like in weewx.conf."""
     out = set()
-    for k, v in config.items():
+    for k in config:
+        v = dict.__getitem__(config, k)     # as written: ConfigObj would try to fill in a %(name)s
         if hasattr(v, 'items'):
             out |= secrets(v)
-        elif re.search(r'passw|passkey|secret|token|key$|^pwd', str(k), re.I):
-            out |= {i for i in _list(v) if len(i) >= 6}
+        elif re.search(r'passw|passphrase|passkey|(^|_)pass$|secret|token|key$|pwd|app_?id$|auth$', str(k), re.I):
+            items = _list(v)
+            out |= {i for i in items + [','.join(items), ', '.join(items), str(v)]
+                    if len(i) >= 3 and i.lower() not in ('true', 'false', 'none', 'yes')}
     return out
 
 
@@ -629,11 +639,14 @@ def clean(text, hidden=()):
     """Without anything private: an address keeps only its site."""
     t = ' '.join(str(text)[:2000].split())
     for h in sorted(hidden, key=len, reverse=True):
-        t = t.replace(h, '***').replace(urllib.parse.quote(h, safe=''), '***')
-    t = re.sub(r'(\w+://)(?:[^\s/@\'"<>]*@)?([^\s/?#\'"<>]+)[^\s\'"<>]*', r'\1\2/…', t)
+        for form in {h, urllib.parse.quote(h, safe='')}:
+            # a short one may also be part of an ordinary word
+            t = t.replace(form, '***') if len(h) >= 6 else re.sub(r'(?<!\w)%s(?!\w)' % re.escape(form), '***', t)
+    t = re.sub(r'(\w+://)(?:[^\s\'"<>]*@)?([\w.:\[\]-]+)[^\s\'"<>]*', r'\1\2/…', t)
     t = re.sub(r'\?[^\s\'"<>]*=[^\s\'"<>]*', '?…', t)
     t = re.sub(r'(?i)\b((?:proxy-)?authorization|bearer)\b[\s:=]+(?:(?:bearer|basic)\s+)?[^\s,]+', r'\1 ***', t)
-    t = re.sub(r'(?i)([\w-]*(?:passw(?:or)?d|passkey|secret|token|appid|api_?key|_key|pwd)[\'"]?\s*[=:]\s*)[^\s,;&]+', r'\1***', t)
+    t = re.sub(r'(?i)([\w-]*(?:passw(?:or)?d|passphrase|passkey|secret|token|appid|api_?key|_key|pwd)[\'"]?\s*[=:]\s*)'
+               r'("[^"]*(?:"|$)|\'[^\']*(?:\'|$)|[^\s,;&]+)', r'\1***', t)
     t = re.sub(r'\b(?=\w*\d)(?=\w*[A-Za-z])\w{20,}\b', '***', t)
     return t if len(t) <= 300 else t[:299] + '…'
 
@@ -664,27 +677,23 @@ class Errors(logging.Handler):
             if record.name == __name__:     # a message that cannot be sent is not news to send
                 return
             text = record.getMessage()
-            if not text.strip():
+            if not text.strip() or text.startswith('Keyboard interrupt'):
                 return
             if text[0].isspace() or text.startswith('***'):     # WeeWX's way to say more about the last one
-                e = self.last.get(record.thread)
-                if e and not e['more']:
-                    e['more'] = text.strip(' *\t\n')
+                self._more(record.thread, text.strip(' *\t\n'))
                 return
             if record.exc_info and record.exc_info[1]:
                 more = '%s: %s' % (type(record.exc_info[1]).__name__, record.exc_info[1])
             else:
                 more = ''
-            if any(i in (record.name + ' ' + text + ' ' + more).lower() for i in self.ignore):
+            if self._ignored(record.name + ' ' + text + ' ' + more):
                 self.last.pop(record.thread, None)
                 return
-            # the same but for numbers, such as the time, is the same error
-            key = record.name + ' ' + re.sub(r'\d+', '#', re.sub(r'0x[0-9a-fA-F]+', '#', text))
-            key = hashlib.sha256(key.encode('utf-8', 'replace')).hexdigest()[:16]
+            key = self._key(record.name, text)
             if key not in self.seen and len(self.seen) >= 200:
                 self.seen.pop(min(self.seen, key=lambda k: self.seen[k]['times'][-1]))
             e = self.seen.setdefault(key, {'times': collections.deque(maxlen=1000)})
-            e.update(name=record.name, text=text, more=more, fatal=record.levelno >= logging.CRITICAL)
+            e.update(key=key, name=record.name, text=text, more=more, fatal=record.levelno >= logging.CRITICAL, stopped=False)
             e['times'].append(self.clock())
             if len(self.last) > 50:
                 self.last.clear()
@@ -693,6 +702,39 @@ class Errors(logging.Handler):
                 self.wake.set()
         except Exception:
             self.handleError(record)
+
+    def _ignored(self, text):
+        return any(i in text.lower() for i in self.ignore)
+
+    @staticmethod
+    def _key(*text):
+        """The same but for numbers, such as the time, is the same error."""
+        key = re.sub(r'\d+', '#', re.sub(r'0x[0-9a-fA-F]+', '#', ' '.join(text)))
+        return hashlib.sha256(key.encode('utf-8', 'replace')).hexdigest()[:16]
+
+    def _more(self, thread, text):
+        e = self.last.get(thread)
+        if not e or self.seen.get(e['key']) is not e:
+            return
+        if self._ignored(text):
+            e['times'].pop()
+            if not e['times']:
+                del self.seen[e['key']]
+            del self.last[thread]
+            return
+        if text.startswith('Exiting'):
+            e['stopped'] = True
+        if e['more']:
+            return
+        e['more'] = text
+        if e['fatal']:                      # the first line can be the same for every cause
+            when = e['times'].pop()
+            if not e['times']:
+                del self.seen[e['key']]
+            key = self._key(e['name'], e['text'], text)
+            times = self.seen[key]['times'] if key in self.seen else collections.deque(maxlen=1000)
+            times.append(when)
+            self.seen[key] = self.last[thread] = dict(e, key=key, times=times)
 
     def due(self):
         """[(key, error, how often in the last day)], and forgets what is over."""
@@ -709,17 +751,22 @@ class Errors(logging.Handler):
                     out.append((key, dict(e), len(e['times'])))
         finally:
             self.release()
-        return sorted(out, key=lambda x: (not x[1]['fatal'], -x[2]))
+        return sorted(out, key=lambda x: (not x[1]['stopped'], not x[1]['fatal'], -x[2]))
 
     def message(self, due):
-        esc, out = html.escape, ['<b>%s</b>' % ('WeeWX stopped with an error' if due[0][1]['fatal'] else 'WeeWX errors')]
-        for _, e, n in due[:8]:
+        esc = html.escape
+        title = 'WeeWX stopped with an error' if any(e['stopped'] for _, e, _ in due) else \
+            'Serious WeeWX error' if due[0][1]['fatal'] else 'WeeWX errors'
+        out, left = '<b>%s</b>' % title, len(due)
+        for _, e, n in due:
             times = '' if n == 1 else ' (%s times in the last day)' % ('1000 or more' if n >= 1000 else n)
-            out.append('<b>%s</b>%s\n%s' % (esc(re.sub(r'^(user|weewx)\.', '', e['name']).replace('__main__', 'WeeWX')), times,
-                                            esc('\n'.join(clean(t, self.hidden) for t in (e['text'], e['more']) if t))))
-        if len(due) > 8:
-            out.append('And %d more, see the WeeWX log.' % (len(due) - 8))
-        return '\n\n'.join(out)
+            block = '\n\n<b>%s</b>%s\n%s' % (
+                esc(re.sub(r'^(user|weewx)\.', '', e['name'])[:60].replace('__main__', 'WeeWX')), times,
+                esc('\n'.join(clean(t, self.hidden) for t in (e['text'], e['more']) if t)))
+            if left < len(due) and len(out) + len(block) > 3800:        # Telegram takes 4096
+                break
+            out, left = out + block, left - 1
+        return out + ('\n\nAnd %d more, see the WeeWX log.' % left if left else '')
 
     def flush_due(self):
         """Sends what is due, all in one message, unless one was just sent."""
@@ -768,16 +815,18 @@ class Sensors:
     """Says when a sensor that reports regularly stops, and when it is back. It
     goes by the station's own archive, so there is nothing to list."""
 
-    def __init__(self, checker, archive, clock=time.time):
+    def __init__(self, checker, archive, clock=time.time, steady=time.monotonic):
         """archive() gives a context with (columns, table, function to run SQL)."""
-        self.checker, self.archive, self.clock = checker, archive, clock
+        self.checker, self.archive, self.clock, self.steady = checker, archive, clock, steady
         section = (checker.config.get('Watcher') or {}).get('sensors') or {}
         self.quiet = self._minutes(section.get('quiet_minutes'), 60)
         self.own = {k: self._minutes(v, self.quiet / 60) for k, v in (section.get('minutes') or {}).items()}
         self.also, self.ignore = set(_list(section.get('also'))), set(_list(section.get('ignore')))
         self.file = os.path.join(checker.folder, 'watcher-sensors.json')
-        self.told = {k: v for k, v in checker.load(self.file).items() if isinstance(v, (int, float))}
+        saved = checker.load(self.file)
+        self.told, self.back = ({k: v for k, v in (saved.get(n) or {}).items() if isinstance(v, (int, float))} for n in ('told', 'back'))
         self.started, self.newest, self.watching, self.wait = clock(), None, None, 0
+        self.arrived = (None, steady())     # the newest record, and when it came by a clock nobody sets
 
     @staticmethod
     def _minutes(value, default):
@@ -793,11 +842,13 @@ class Sensors:
             newest, step = (sql('SELECT dateTime, `interval` FROM %s WHERE dateTime <= ? ORDER BY dateTime DESC LIMIT 1'
                                 % table, (now + 60,)) or [(None, 5)])[0]
             step = (step or 5) * 60
+            if newest != self.arrived[0]:
+                self.arrived = (newest, self.steady())
             # no records at all: the station, not a sensor
             if 'station' in self.told:
                 if newest and newest > self.told['station']:
                     back['station'] = (newest, newest - self.told['station'])
-            elif now - max(newest or 0, self.started) >= max(self.quiet, 3 * step):
+            elif self.steady() - self.arrived[1] >= max(self.quiet, 3 * step):
                 gone['station'] = (newest or self.started, None)
             if newest is None or newest == self.newest:
                 return gone, back
@@ -818,9 +869,9 @@ class Sensors:
                                     (self.told[n],))[0][0]
                         back[n] = (first, first - self.told[n])
                     continue
-                # a day of data, and there at least half of the time
-                if not count or last - first < DAY - step or \
-                        count < 0.5 * records * (last - first) / max(newest - start, 1):
+                # a day of data, and there at least half of the time, unless it was known and is just back
+                if not count or newest - self.back.get(n, 0) >= 7 * DAY and (
+                        last - first < DAY - step or count < 0.5 * records * (last - first) / max(newest - start, 1)):
                     continue
                 watching.append(n)
                 limit = max(self.own.get(n, self.quiet), 3 * step)
@@ -847,7 +898,7 @@ class Sensors:
             return
         parts = []
         if gone:
-            lines = ['The whole station: no weather data for ' + span(now - gone['station'][0])] if 'station' in gone else []
+            lines = ['The whole station: no weather data for ' + span(self.steady() - self.arrived[1])] if 'station' in gone else []
             lines += ['%s: nothing for %s, last reading %s' % (n, span(now - t), '%.4g' % v if isinstance(v, (int, float)) else v)
                       for n, (t, v) in gone.items() if n != 'station']
             parts.append(('Gone quiet', lines))
@@ -861,9 +912,11 @@ class Sensors:
             self.wait, self.newest = now + GAP, None        # look again then
             return
         self.told.update((n, t) for n, (t, _) in gone.items())
-        for n in back:
+        for n, (t, _) in back.items():
             del self.told[n]
-        self.checker.save(self.file, self.told)
+            self.back[n] = t
+        self.back = {n: t for n, t in self.back.items() if now - t < 8 * DAY}
+        self.checker.save(self.file, {'told': self.told, 'back': self.back})
 
     def work(self):
         while True:
@@ -887,6 +940,12 @@ else:
 
         def __init__(self, engine, config_dict):
             super().__init__(engine, config_dict)
+            try:
+                self.start(config_dict)
+            except Exception:               # never a reason for WeeWX not to run
+                log.exception('not everything could be started')
+
+        def start(self, config_dict):
             if not _on((config_dict.get('Watcher') or {}).get('enable')):
                 log.info('switched off')
                 return
