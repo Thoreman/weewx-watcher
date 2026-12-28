@@ -21,9 +21,18 @@ also works with Home Assistant. A message looks like this:
 
 Watcher never installs or updates anything itself.
 
-**Contents:** [Install](#install) · [Messages](#messages) · [Errors](#errors) · [Quiet sensors](#quiet-sensors) ·
+**Contents:** [Why](#why) · [Install](#install) · [Messages](#messages) · [Errors](#errors) · [Quiet sensors](#quiet-sensors) ·
 [Options](#options) · [Privacy](#privacy) · [Problems](#problems) · [How it decides](#how-it-decides) ·
 [For authors](#for-extension-authors)
+
+## Why
+
+AI is making it quicker and easier to find and attack weaknesses in software, so keeping everything up to
+date matters more than it used to. That includes WeeWX extensions, but nothing tells you when one has a
+newer version. Some extensions and skins are also updated often, and it is easy to miss a new version.
+
+Watcher only knows that there is a newer version, not whether it fixes a security problem. It does not look
+for weaknesses itself, so the release notes are still worth reading.
 
 ## Install
 
