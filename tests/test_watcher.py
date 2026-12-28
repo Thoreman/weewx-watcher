@@ -3,6 +3,7 @@ import json
 import logging
 import contextlib
 import os
+import re
 import sqlite3
 import sys
 import urllib.error
@@ -484,3 +485,56 @@ def test_an_empty_archive(tmp_path):
     s = Station(tmp_path)
     s.s.round()
     assert not s.said
+
+
+# ---- versions that mislead ----------------------------------------------------
+
+def test_a_test_version_counts_when_there_is_nothing_else():
+    assert u.latest('github:a/b', web({RAW + 'a/b/HEAD/install.py': b'X(version="3.4.0b1")'}))['version'] == '3.4.0b1'
+
+
+def test_an_author_who_forgot_to_raise_the_installers_number():
+    p = web({GH + 'a/b/releases/latest': {'tag_name': 'v4.5'}, RAW + 'a/b/v4.5/install.py': b'X(version="4.4")'})
+    states = {v: u.check([item(source='github:a/b', version=v)], p)[0] for v in ('4.4', '4.3', '4.5')}
+    assert states['4.4']['state'] == u.UNKNOWN and 'still says 4.4' in states['4.4']['why'] and not states['4.4']['retry']
+    assert states['4.3']['state'] == u.UPDATE and states['4.5']['state'] == u.CURRENT
+    # read from the module itself, it can be trusted
+    assert u.check([item(source='github:a/b', version='4.4', true=True)], p)[0]['state'] == u.UPDATE
+
+
+def test_an_installer_that_gives_its_details_as_a_dictionary():
+    text = 'VERSION = "3.4"\nc = {"name": "not this"}\nd = {"version": VERSION, "name": "Sub", "description": "About"}\nX(d)'
+    assert u.read_source(text)[:2] == ('Sub', '3.4') and u.read_source(text)[3] == 'About'
+
+
+def test_the_built_in_list_is_well_formed():
+    assert all(k == k.lower() for k in u.KNOWN)
+    assert all(s is None or re.fullmatch(r'github:[\w.-]+/[\w.-]+|zip:https://\S+', s) for s, _ in u.KNOWN.values())
+
+
+# ---- somebody else's text -----------------------------------------------------
+
+@pytest.mark.parametrize('version', ['2' + '.1' * 3000, '2' * 5000, '2.0' + 'b' * 5000])
+def test_a_huge_version_is_no_version(version):
+    got = u.latest('github:a/b', web({RAW + 'a/b/HEAD/install.py': b'X(version="%s")' % version.encode()}))
+    assert got['version'] is None or len(got['version']) <= 30
+
+
+def test_a_version_carries_nothing_else():
+    assert u.plain('2.0b.evil.com') == '2.0b' and u.plain('v2<a href="https://evil">') == '2'
+    for v in ('3.4.0b1', '3.5.0-rc02a', '0.1.0a28', '2022.02.27', '1.2.0-rc03', '0.9b3'):
+        assert u.plain('v' + v) == v
+
+
+def test_huge_or_nested_code_is_not_read():
+    for text in ('x = 1' + '+1' * 600_000, 'x = ' + '-' * 90_000 + '1', 'x = a' + '.b' * 90_000):
+        try:
+            assert u.read_source(text)[:2] == (None, None)
+        except (RecursionError, MemoryError):
+            pass                                # check() reports it as could not be reached
+
+
+def test_a_download_cannot_lead_to_another_repository():
+    url = 'https://github.com/a/b/releases/download/../../../../evil/r/archive/HEAD.zip'
+    got = u.latest('github:a/b', web({GH + 'a/b/releases/latest': {'tag_name': 'v2', 'assets': [{'browser_download_url': url}]}}))
+    assert 'evil' not in str(got)

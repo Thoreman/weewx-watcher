@@ -34,7 +34,7 @@ import urllib.request
 import warnings
 import zipfile
 
-VERSION = '0.3.0'
+VERSION = '0.4.0'
 log = logging.getLogger(__name__)
 
 # Installer name (lower case) -> (where it is published, what holds its true version:
@@ -42,38 +42,107 @@ log = logging.getLogger(__name__)
 # itself, with UPDATE_SOURCE = 'github:owner/repository' in its install.py, and
 # [Watcher] [[extensions]] overrides both.
 KNOWN = {
+    'aero': ('github:sankara/weewx-skin-aero', None),
+    'aganetwx': ('github:aganet/weewx-aganetwx', None),
     'airlink': ('github:chaunceygardiner/weewx-airlink', None),
+    'airq': ('github:roe-dl/weewx-airQ', None),
+    'ambientweatherapi': ('github:themoosman/weewx-ambientweatherapi-json', None),
+    'aprs-formatter': ('github:cavedon/weewx-aprs', None),
+    'aqi': ('github:jonathankoren/weewx-aqi', None),
+    'as3935': ('github:matthewwall/weewx-as3935', None),
     'belchertown': ('github:poblabs/weewx-belchertown', None),
     'bootstrap': ('github:brewster76/fuzzy-archer', None),
+    'byows_rpi': ('github:jardiamj/BYOWS_RPi', None),
+    'celestial': ('github:chaunceygardiner/weewx-celestial', None),
+    'cmon': ('github:matthewwall/weewx-cmon', None),
+    'crt': ('github:matthewwall/weewx-crt', None),
+    'davishealthapi': ('github:uajqq/weewx-davishealthapi', None),
+    'ecowitt_console_emulator': ('github:Millardiang/weewx-ecowitt_console_emulator', None),
+    'ecowitt_http': ('github:weewx-contrib/weewx-ecowitt_local_http', None),
     'ecowittcustom': ('zip:https://github.com/WernerKr/Ecowitt-or-DAVIS-stations-and-Season-skin'
                       '/raw/HEAD/ecowittcustom.zip', 'ecowittcustom'),
+    'envoy': ('github:matthewwall/weewx-envoy', None),
+    'filepile': ('github:tkeffer/filepile', None),
+    'foobot': ('github:matthewwall/weewx-foobot', None),
     'forecast': ('github:matthewwall/weewx-forecast', None),
-    'gts': ('github:roe-dl/weewx-GTS', None),
+    'gopher': ('github:boosterl/weewx-gopher', None),
     'gtown': (None, 'skins/gtown/skin.conf'),
     'gtown-api': (None, 'gtown_api'),
+    'gts': ('github:roe-dl/weewx-GTS', None),
+    'gw1000': ('github:bidord/weewx-gw1000', None),
+    'healthchecks': ('github:uajqq/weewx-healthchecks', None),
+    'hp3000': ('github:matthewwall/weewx-hp3000', None),
+    'hubitat': ('github:dennypage/weewx-hubitat', None),
+    'idokep': ('github:lorantkurthy/weewx-idokep', None),
     'influx': ('github:matthewwall/weewx-influx', 'influx'),
+    'inigo': ('github:evilbunny2008/weewx-inigo', None),
     'interceptor': ('github:matthewwall/weewx-interceptor', 'interceptor'),
-    'jas': ('github:bellrichm/weewx-jas', None),
+    'jas': ('github:weewx-extensions/jas', None),
+    'klimalogg': ('github:matthewwall/weewx-klimalogg', None),
+    'loopdata': ('github:chaunceygardiner/weewx-loopdata', None),
+    'mesowx': ('github:glennmckechnie/weewx-mesowx', None),
+    'meteostick': ('github:matthewwall/weewx-meteostick', None),
+    'meteotemplate': ('github:matthewwall/weewx-meteotemplate', None),
     'mqtt': ('github:matthewwall/weewx-mqtt', 'mqtt'),
-    'mqttsubscribe': ('github:bellrichm/WeeWX-MQTTSubscribe', None),
+    'mqttpublish': ('github:weewx-mqtt/publish', None),
+    'mqttsubscribe': ('github:weewx-mqtt/subscribe', None),
     'neowx-material': ('github:seehase/neowx-material', None),
+    'netatmo': ('github:matthewwall/weewx-netatmo', None),
     'new-belchertown': ('github:uajqq/weewx-belchertown-new', None),
+    'nws': ('github:chaunceygardiner/weewx-nws', None),
+    'obwx': ('github:stormchasertech/obwx', None),
+    'opensensemap': ('github:sbsrouteur/weewx-opensensemap', None),
+    'owfs': ('github:matthewwall/weewx-owfs', None),
     'owm': ('github:matthewwall/weewx-owm', 'owm'),
+    'photovoltaics': ('github:roe-dl/weewx-photovoltaics', None),
+    'postgresql': ('github:tkeffer/weewx-postgresql', None),
     'purple': ('github:chaunceygardiner/weewx-purple', None),
+    'purpleair': ('github:bakerkj/weewx-purpleair', None),
+    'regionalwetter-sachsen-anhalt': ('github:roe-dl/weewx-rwsa', None),
+    'rmi': ('github:boosterl/weewx-rmi', None),
     'rtcr': (None, 'rtcr'),
+    'rtldavis': ('github:lheijst/weewx-rtldavis', None),
+    's3upload': ('github:wmadill/weewx-S3upload', None),
     'sdr': ('github:matthewwall/weewx-sdr', 'sdr'),
+    'sds011': ('github:matthewwall/weewx-sds011', None),
+    'sftp': ('github:matthewwall/weewx-sftp', None),
     'skyfield almanac': ('github:roe-dl/weewx-skyfield-almanac', 'skyfieldalmanac'),
+    'sqlbackup': ('github:glennmckechnie/weewx-sqlbackup', None),
+    'svg2png': ('github:roe-dl/weewx-svg2png', None),
+    'twitter': ('github:matthewwall/weewx-twitter', None),
+    'uradmon': ('github:glennmckechnie/weewx-uradmon', None),
+    'vantagenext': ('github:chaunceygardiner/weewx-vantagenext', None),
+    'vedirect': ('github:matthewwall/weewx-vedirect', None),
+    'wcloud': ('github:matthewwall/weewx-wcloud', None),
     'weatherflowudp': ('github:captain-coredump/weatherflow-udp', None),
+    'weatherlinkliveudp': ('github:grebleem/weewx-weatherlinkliveudp', None),
+    'weatherprism': ('github:neoground/weatherprism', None),
+    'weewx-brultech': ('github:tkeffer/weewx-brultech', None),
+    'weewx-ecowittgateway': ('github:Millardiang/weewx-ecowittGateway', None),
+    'weewx-live': ('github:Jterrettaz/WeewxLive', None),
+    'weewx-wdc': ('github:Daveiano/weewx-wdc', None),
+    'wh23xx': ('github:matthewwall/weewx-wh23xx', None),
     'windguru': ('github:claudobahn/weewx-windguru', 'windguru'),
     'windy': ('github:matthewwall/weewx-windy', 'windy'),
+    'wlip-emulator': ('github:iiseppi/wlip-emulator', None),
+    'wmr200': ('github:weewx/weewx-wmr200', None),
+    'wmr89': ('github:tkeffer/weewx-wmr89', None),
+    'wns': ('github:roe-dl/weewx-wns', None),
+    'ws6in1': ('github:BobAtchley/weewx-ws6in1', None),
     'wxgraphic': ('github:glennmckechnie/weewx-wxgraphic', None),
+    'wxobs': ('github:glennmckechnie/weewx-wxobs', None),
+    'wxskyfield': ('github:chaunceygardiner/weewx-skyfield', None),
+    'wxt5x0': ('github:matthewwall/weewx-wxt5x0', None),
+    'wxtoot': ('github:glennmckechnie/weewx-mastodon', None),
     'xaggs': ('github:tkeffer/weewx-xaggs', None),
+    'xtide': ('github:chaunceygardiner/weewx-xtide', None),
 }
 WEEWX = 'github:weewx/weewx'
 
 UPDATE, CURRENT, UNKNOWN = 'update', 'current', 'unknown'
 DAY = 86400
 MAX_BYTES = 20_000_000
+MAX_SOURCE = 1_000_000    # a larger installer or module is not read: it is somebody else's text
 REMIND = 30 * DAY         # once, when an update has been left
 BROKEN = 21 * DAY         # no answer for this long is worth a message
 GAP = 900                 # at least this long between messages about errors
@@ -90,7 +159,7 @@ MEASURED = re.compile(
 def parse(text):
     """'weewx-belchertown-3.2.3' -> ((3, 2, 3), stable), or None."""
     m = re.search(r'(?<![\d.])(\d+(?:\.\d+)*)[-_.]?(a|b|rc|alpha|beta|dev|pre)?', str(text or ''), re.I)
-    if not m:
+    if not m or len(m[0]) > 30:
         return None
     parts = [int(p) for p in m[1].split('.')]
     while len(parts) > 1 and parts[-1] == 0:        # 2.0 is 2
@@ -100,8 +169,8 @@ def parse(text):
 
 def plain(text):
     """The version alone, as its author writes it."""
-    m = re.search(r'(?<![\d.])\d+(?:\.\d+)*(?:[-_.]?(?:a|b|rc|alpha|beta|dev|pre)[\w.]*)?', str(text or ''), re.I)
-    return m[0] if m else None
+    m = re.search(r'(?<![\d.])\d+(?:\.\d+)*(?:[-_.]?(?:a|b|rc|alpha|beta|dev|pre)[-_.]?\d*[a-z]?(?![a-z]))?', str(text or ''), re.I)
+    return m[0] if m and len(m[0]) <= 30 else None
 
 
 def newest(versions):
@@ -126,6 +195,8 @@ def _text(node, names):
 
 def read_source(text):
     """(name, version, every string, description) of an install.py or a module."""
+    if len(text) > MAX_SOURCE:
+        return None, None, [], None
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')     # other people's code
@@ -147,6 +218,12 @@ def read_source(text):
                     name = name or _text(k.value, names)
                 elif k.arg == 'description':
                     about = about or _text(k.value, names)
+    for n in ast.walk(tree) if not (name and version) else ():
+        if isinstance(n, ast.Dict):             # some give them as a dictionary
+            d = {k.value: _text(v, names) for k, v in zip(n.keys, n.values) if isinstance(k, ast.Constant)}
+            if d.get('name') and d.get('version'):
+                name, version, about = name or d['name'], version or d['version'], about or d.get('description')
+                break
     if not version:
         found = [v for k, v in names.items() if re.search(r'(^|_)version_*$', k, re.I)
                  and not re.search('required|min|python|weewx', k, re.I) and parse(v)]
@@ -220,7 +297,7 @@ def installed(user_dir, config):
         claimed.update(modules)
         if key not in ignore:
             out.append({'name': name, 'version': plain(version), 'source': extra.get(key) or own or source or link,
-                        'used': in_use(config, modules, skins), 'note': notes.get(key),
+                        'used': in_use(config, modules, skins), 'note': notes.get(key), 'true': bool(module),
                         'about': short(about), 'by_hand': key not in listed})
 
     for folder in sorted(os.listdir(base)) if os.path.isdir(base) else []:
@@ -285,22 +362,29 @@ def latest(source, get=fetch):
         text = None if release else _maybe(get, raw % 'HEAD')
         head = read_source((text or b'').decode('utf-8', 'replace'))[1]
         best = newest([release.get('tag_name')] + tags + [head])
+        if best is None and parse(head):        # its author offers nothing but a test version
+            best = head
         if best is None:
             return {'version': None, 'page': page, 'archive': None}
         out, at = {'version': plain(best), 'page': page, 'archive': None}, 'HEAD'
         if best == release.get('tag_name') or best in tags:
             # it goes into a command to copy, so nothing a shell could act on
-            at = best if re.fullmatch(r'[\w.+-]+', best) else None
+            at = best if re.fullmatch(r'[A-Za-z0-9_.+-]{1,60}', best) else None
         if best == release.get('tag_name') and at:
             out['page'] = '%s/releases/tag/%s' % (page, at)
             files = [f.get('browser_download_url') or '' for f in release.get('assets') or []]
-            files = [f for f in files if re.fullmatch(re.escape(page) + r'/releases/download/[\w./+-]+\.(zip|tar\.gz|tgz)', f)]
+            files = [f for f in files if re.fullmatch(re.escape(page) + r'/releases/download/[A-Za-z0-9_./+-]{1,150}\.(zip|tar\.gz|tgz)', f) and '..' not in f]
             if len(files) == 1:
                 out['archive'] = files[0]
         if at and not out['archive']:
             out['archive'] = '%s/archive/%s.zip' % (page, at if at == 'HEAD' else 'refs/tags/' + at)
-            if at != 'HEAD' and _maybe(get, raw % at) is None:
+        if at and at != 'HEAD':
+            text = _maybe(get, raw % at)
+            if text is None and '/archive/' in (out['archive'] or ''):
                 out['archive'] = None       # not laid out for weectl
+            says = read_source((text or b'').decode('utf-8', 'replace'))[1]
+            if parse(says) and is_newer(best, says):
+                out['installer'] = plain(says)      # its author forgot to raise it
         return out
     if kind == 'zip' and re.fullmatch(r'https://[\w./+%~-]+', where):
         page = re.sub(r'/raw/.*', '', where)
@@ -308,7 +392,7 @@ def latest(source, get=fetch):
         if data is None:
             return out
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            files = [i for i in z.infolist() if i.filename.endswith('.py') and i.file_size < 2_000_000]
+            files = [i for i in z.infolist() if i.filename.endswith('.py') and i.file_size < MAX_SOURCE]
             files.sort(key=lambda i: not i.filename.endswith('install.py'))
             for i in files:
                 v = newest([read_source(z.read(i).decode('utf-8', 'replace'))[1]])
@@ -362,6 +446,11 @@ def check(items, get=fetch):
                 i['why'] = 'no version published'
             elif not parse(i['version']):
                 i['why'] = 'installed version not known; latest is ' + i['latest']
+            elif got.get('installer') and not i.get('true') and is_newer(i['latest'], i['version']) \
+                    and not is_newer(got['installer'], i['version']):
+                # it would say so for ever, also after updating
+                i['why'] = '%s is out, but its installer still says %s, so there is no telling which you have' % (
+                    i['latest'], got['installer'])
             else:
                 i['state'] = UPDATE if is_newer(i['latest'], i['version']) else CURRENT
     return items

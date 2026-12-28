@@ -94,6 +94,8 @@ low batteries, stuck values, backup sensors or a heartbeat.
             # shown instead of the command, so that you do not overwrite your own changes
             my-extension = I changed this one by hand
 
+The list built into Watcher covers WeeWX and 90 extensions. Others work too, see How it decides.
+
 ## For authors
 
 Say where your extension is published with one line in its `install.py`, and Watcher will use it:
@@ -107,8 +109,9 @@ Say where your extension is published with one line in its `install.py`, and Wat
 - Files copied into `bin/user` by hand are listed, as WeeWX has no record of them.
 - Installers are read as text, never run.
 - The latest version is the highest release or tag on GitHub. If there are no releases, the version in
-  the repository's `install.py` counts too. Test versions (beta, rc) are ignored.
-- If it cannot find out, it says so rather than guessing.
+  the repository's `install.py` counts too. Test versions (beta, rc) are ignored, unless there is nothing else.
+- If it cannot find out, it says so rather than guessing. That includes authors who publish a new version
+  but forget to raise the number in the installer, as WeeWX then records the old one.
 - It contacts GitHub (and Telegram, if you set it up). Nothing about your station goes to GitHub.
 
 GPLv3.
