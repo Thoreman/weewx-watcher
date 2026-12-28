@@ -26,19 +26,21 @@ import json
 import logging
 import os
 import re
+import shlex
 import smtplib
 import ssl
 import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
 import zipfile
 
-VERSION = '0.5.0'
+VERSION = '0.5.1'
 log = logging.getLogger(__name__)
 
 # Installer name (lower case) -> (where it is published, what holds its true version:
@@ -424,23 +426,126 @@ def latest(source, get=fetch):
     raise ValueError('source not understood')
 
 
-def command(item, packaged=None):
+SECURITY = re.compile(r'(?i)(?<![a-z0-9])(CVE-\d{4}-\d+|GHSA-\w+|security|insecure(ly)?|vulnerab[a-z]+|exploit(s|ed|able)?|xss|csrf|ssrf|rce'
+                      r'|cross[ -]site|remote[ -]code|arbitrary[ -]code|denial[ -]of[ -]service'
+                      r'|(path|directory)[ -]traversal|(sql|code|command|shell|script|html)[ -]injection)(?![a-z0-9])')
+NOT_NEWS = r'(?i)#+\s*(distributions?|downloads?|install(ation)?( instructions)?|how to install|assets)\s*:?[\s#]*$'
+THANKS = r'(?mi)^#+\s*(?:(?:new )?contributors|thanks|thank you|acknowledge?ments)\s*[:!]?[\s#]*$'
+
+
+def gist(notes):
+    """The start of an author's release notes, as a few plain lines for a phone:
+    without headings, code, addresses and thanks."""
+    t = str(notes or '')[:20000].replace('\r', '')
+    t = re.sub(r'(?ms)^[ \t]*(```|~~~)[^`\n]*$.*?(^[ \t]*\1[^\n]*$|\Z)|<!--.*?-->', '', t)
+    t = re.split(THANKS, t)[0]
+    parts, new, skip = [], True, False
+    for line in t.split('\n'):
+        if line.startswith('#'):            # how to get it is not news
+            skip = bool(re.match(NOT_NEWS, line))
+        if skip or re.match(r'\s*(```|~~~)', line):
+            continue
+        bullet = re.match(r'\s*([-*+•]|\d+[.)])\s+', line)
+        line = line[bullet.end():] if bullet else line.strip()
+        only_link = re.fullmatch(r'\s*\[(#?\d+|https?://[^\]]*|[\w.+-]+\.(zip|gz|tgz|deb|rpm|whl))\]\([^)]*\)[\s.]*', line)
+        line = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', line)
+        line = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', line)
+        line = re.sub(r'\s+by @[\w-]+ in https?://\S+', '', line)
+        line = re.sub(r'<?https?://\S+|</?[a-zA-Z][^<>]*>|\*\*|__|`', '', line)
+        line = ' '.join(''.join(c for c in line if unicodedata.category(c)[0] != 'C' or c in '\t').split())
+        if not line or only_link or re.match(r'#|[-=*_]{3,}$', line) or re.match(r'(?i)full changelog', line) \
+                or new and not bullet and len(line) <= 40 and line.endswith(':'):
+            new = True                      # nothing, or a heading
+            continue
+        if bullet or new or not parts:
+            parts.append(('- ' if bullet else '') + line)
+        else:                               # a sentence that was wrapped
+            parts[-1] += ' ' + line
+        new = False
+        if sum(map(len, parts)) > 600:
+            break
+    out = ''
+    for p in parts:
+        if len(out) + len(p) > 280:
+            if len(out) < 120:
+                out += '\n' + p[:280 - len(out)].rsplit(' ', 1)[0].rstrip(' ,;:-')
+            return out.strip().rstrip(':') + ' …'
+        out += '\n' + p
+    return out.strip()
+
+
+def news(source, old, new, get=fetch):
+    """(gist of the newest notes, versions whose notes mention security), over
+    all releases since the installed one. Raises when they cannot be read."""
+    since = []
+    for page in range(1, 6):
+        answer = json.loads(_maybe(get, 'https://api.github.com/repos/%s/releases?per_page=100&page=%d' % (source.partition(':')[2], page)) or b'[]')
+        found = [(plain(r.get('tag_name')), str(r.get('body') or '')) for r in answer if not r.get('draft') and not r.get('prerelease')]
+        since += [(v, body) for v, body in found if v and is_newer(v, old) and not is_newer(v, new)]
+        if len(answer) < 100 or any(v and parse(v) and not is_newer(v, old) for v, _ in found):
+            break
+    return next((gist(body) for v, body in since if parse(v) == parse(new)), ''), [v for v, body in since if SECURITY.search(body)]
+
+
+def restart(exists=os.path.exists, read=_read):
+    """The command that restarts WeeWX here, or None when that is not known."""
+    if exists('/.dockerenv') or exists('/run/.containerenv'):
+        return None
+    unit = re.search(r'/system\.slice/(?:[^/\n]+\.slice/)?([\w@.-]*weewx[\w@.-]*)\.service', read('/proc/self/cgroup') or '')
+    if unit:                                # what runs this very process
+        return 'sudo systemctl restart ' + unit[1]
+    if exists('/run/systemd/system'):
+        known = any(exists(d + '/systemd/system/weewx.service') for d in ('/etc', '/lib', '/usr/lib'))
+        return 'sudo systemctl restart weewx' if known else None
+    mac = '/Library/LaunchDaemons/com.weewx.weewxd.plist'
+    if exists(mac):
+        return 'sudo launchctl unload %s\nsudo launchctl load %s' % (mac, mac)
+    return 'sudo /etc/init.d/weewx stop\nsudo /etc/init.d/weewx start' if exists('/etc/init.d/weewx') else None
+
+
+def place(config_path=None, module=None, python=sys.executable, exists=os.path.exists, read=_read):
+    """How WeeWX was installed here, as the commands that suit it:
+    {weewx, extension, restart, container}. module is where weewx itself is."""
+    here = {'container': exists('/.dockerenv') or exists('/run/.containerenv'), 'restart': restart(exists, read)}
+    module, quote = (module or '').replace('\\', '/'), shlex.quote
+    if module.startswith('/usr/share/weewx/') or not module and exists('/usr/share/weewx'):
+        usual, weectl = '/etc/weewx/weewx.conf', 'sudo weectl'
+        here['weewx'] = 'sudo apt update && sudo apt install --only-upgrade weewx'
+        if not exists('/var/lib/dpkg/info/weewx.list'):
+            for tool in 'zypper update', 'dnf upgrade', 'yum update':
+                if exists('/usr/bin/' + tool.split()[0]):
+                    here['weewx'] = 'sudo %s weewx' % tool
+                    break
+    else:
+        usual = None
+        beside = os.path.dirname(python or '') + '/weectl'
+        source = os.path.dirname(os.path.dirname(module)) + '/weectl.py'
+        if module and not re.search('/(site|dist)-packages/', module) and exists(source):
+            weectl, here['weewx'] = '%s %s' % (quote(python), quote(source)), None      # a copy from git
+        else:                               # in full, as its environment may not be active
+            weectl = quote(beside) if exists(beside) else 'weectl'
+            here['weewx'] = (quote(python) if exists(beside) else 'python3') + ' -m pip install --upgrade weewx'
+    here['extension'] = weectl + ' extension install '
+    # with pip, the one who reads this may not be the user WeeWX runs as
+    here['config'] = '' if not config_path or usual and os.path.realpath(config_path) == os.path.realpath(usual) \
+        else ' --config=' + quote(config_path)
+    return here
+
+
+def command(item, here=None):
     """(command to copy or None, why there is none)."""
-    if packaged is None:                # from WeeWX's own package, not pip
-        packaged = os.path.isdir('/usr/share/weewx')
+    here = here or place()
     if item['name'] == 'WeeWX':
-        if not packaged:
-            return 'pip install --upgrade weewx', None
-        if os.path.exists('/usr/bin/dnf'):
-            return 'sudo dnf upgrade weewx', None
-        return 'sudo apt update && sudo apt install --only-upgrade weewx', None
+        if here['container']:
+            return None, 'WeeWX runs in a container, so use a newer image'
+        return here['weewx'], None if here['weewx'] else 'WeeWX runs from a copy of its source, so update that'
     if item['note']:
         return None, 'update by hand: ' + item['note']
     if item.get('by_hand'):
         return None, 'copied in by hand, so replace the file yourself'
     if not item['archive']:
         return None, 'see the page for how to update'
-    return ('sudo ' if packaged else '') + 'weectl extension install ' + item['archive'], None
+    return here['extension'] + item['archive'] + here['config'], None
 
 
 def check(items, get=fetch):
@@ -473,11 +578,24 @@ def check(items, get=fetch):
                     i['latest'], got['installer'])
             else:
                 i['state'] = UPDATE if is_newer(i['latest'], i['version']) else CURRENT
+                if i['state'] == UPDATE and i['source'].startswith('github:'):
+                    try:
+                        i['gist'], i['security'] = news(i['source'], i['version'], i['latest'], get)
+                    except Exception:       # the update itself is told, and this looked at again
+                        i['unread'] = True
     return items
 
 
-def report(items):
+UNREAD = 'The release notes could not be read'
+
+
+def warning(item):
+    return 'The release notes mention security (%s)' % ', '.join(item['security'][:5])
+
+
+def report(items, here=None):
     """Lines for the log or the terminal."""
+    here = here or place()
     groups = (('Update available', lambda i: i['state'] == UPDATE and i['used']),
               ('Update available, but switched off here', lambda i: i['state'] == UPDATE and not i['used']),
               ('Up to date', lambda i: i['state'] == CURRENT),
@@ -491,7 +609,11 @@ def report(items):
                 yield '%s: %s %s' % (title, i['name'], '%s -> %s  %s' % (i['version'], i['latest'], i['page'])
                                      if i['state'] == UPDATE else '%s, %s' % (i['version'] or '', i['why']))
                 if i['state'] == UPDATE:
-                    cmd, why = command(i)
+                    if i.get('security'):
+                        yield '    ' + warning(i)
+                    if i.get('unread'):
+                        yield '    ' + UNREAD
+                    cmd, why = command(i, here)
                     yield '    ' + (cmd or why)
     loose = [i['name'] for i in items if i.get('loose') and not i['source']]
     if loose:
@@ -513,22 +635,29 @@ def telegram(token, method, get=fetch, **params):
     return d['result']
 
 
-def messages(items, title=None):
+def messages(items, title=None, here=None):
     """Telegram HTML, in as many messages as the size limit needs. A command
     is copied by tapping it."""
-    e, blocks = html.escape, []
-    for i in items:
-        cmd, why = command(i)
+    e, blocks, here = html.escape, [], here or place()
+    for i in sorted(items, key=lambda i: not i.get('security')):
+        cmd, why = command(i, here)
         blocks.append('\n'.join(filter(None, [
             '<b>%s</b> %s → %s%s' % (e(i['name']), e(i['version']), e(i['latest']), '' if i['used'] else ' (switched off)'),
             e(i.get('about') or ''),
+            '⚠ <b>%s</b>' % e(warning(i)) if i.get('security') else '',
+            UNREAD + ' now, so Watcher will look again. You will hear if they mention security.' if i.get('unread') else '',
+            'From the author’s notes:\n' + e(i['gist']) if i.get('gist') else '',
             '<a href="%s">%s</a>' % (e(i['page'], quote=True), 'What’s new' if '/releases/' in i['page'] else 'Project page'),
             '<pre>%s</pre>' % e(cmd) if cmd else '⚠ ' + e(why)])))
     title = title or ('1 WeeWX update available' if len(items) == 1 else '%d WeeWX updates available' % len(items))
     end = 'Nothing has been changed.'
-    if any(command(i)[0] for i in items):
-        end += ' An update replaces the extension’s files, including any changes of your own. Restart WeeWX afterwards:' \
-               '\n<pre>sudo systemctl restart weewx</pre>'
+    if not any(i.get('security') for i in items):
+        end += ' Not every author says so when an update fixes a security problem.'
+    if any(command(i, here)[0] for i in items):
+        end += ' An update replaces the extension’s files, including any changes of your own. Restart WeeWX afterwards' \
+               + (':\n<pre>%s</pre>' % e(here['restart']) if here['restart'] else '.')
+        if here['container']:
+            end += ' WeeWX runs in a container: what you update inside is usually lost when the container is made again.'
     out = ['<b>%s</b>' % title]
     for b in blocks + [end]:
         if len(out[-1]) + len(b) > 3800:
@@ -667,6 +796,7 @@ class Checker:
     def __init__(self, config, user_dir, weewx_version, get=fetch, clock=time.time):
         self.config, self.user_dir, self.weewx_version = config, user_dir, weewx_version
         self.get, self.clock = get, clock
+        self.here = place(config.get('config_path'), getattr(weewx, '__file__', None))
         root = str(((config.get('DatabaseTypes') or {}).get('SQLite') or {}).get('SQLITE_ROOT') or 'archive')
         self.folder = os.path.join(str(config.get('WEEWX_ROOT') or os.path.dirname(os.path.dirname(user_dir))), root)
         self.state_file = os.path.join(self.folder, 'watcher.json')
@@ -766,21 +896,29 @@ class Checker:
         state, now = self.load(self.state_file), self.clock()
         told, silent = ({k: v for k, v in (state.get(n) or {}).items() if isinstance(v, dict)} for n in ('told', 'silent'))
         items = self.look()
-        for line in report(items):
+        for line in report(items, self.here):
             log.log(logging.WARNING if line.startswith('Update available') else logging.INFO, line)
         due = [i for i in items if i['state'] == UPDATE]
         fresh = [i for i in due if told.get(i['name'], {}).get('version') != i['latest']]
-        late = [i for i in due if self.remind and i not in fresh and not told[i['name']].get('reminded')
+        # told before, when their notes could not be read
+        read = [i for i in due if i not in fresh and told[i['name']].get('unread') and not i.get('unread')]
+        secure = [i for i in read if i.get('security')]
+        late = [i for i in due if self.remind and i not in fresh and i not in secure and not told[i['name']].get('reminded')
                 and now - told[i['name']].get('at', now) >= self.remind]
         silent = {i['name']: silent.get(i['name']) or {'since': now} for i in items if i['retry']}
         lost = [n for n, v in silent.items() if not v.get('told') and now - v['since'] >= BROKEN]
         sent = []
         if fresh:
-            sent.append(self.send(messages(fresh)))
+            sent.append(self.send(messages(fresh, here=self.here)))
             if sent[-1]:
-                told.update((i['name'], {'version': i['latest'], 'at': now}) for i in fresh)
+                told.update((i['name'], dict({'version': i['latest'], 'at': now}, **({'unread': True} if i.get('unread') else {}))) for i in fresh)
+        if secure:
+            sent.append(self.send(messages(secure, 'Security mentioned in a WeeWX update', self.here)))
+        for i in read:
+            if i not in secure or sent[-1]:
+                del told[i['name']]['unread']
         if late:
-            sent.append(self.send(messages(late, 'Still to update')))
+            sent.append(self.send(messages(late, 'Still to update', self.here)))
             if sent[-1]:
                 for i in late:
                     told[i['name']]['reminded'] = True
@@ -791,7 +929,8 @@ class Checker:
                 for n in lost:
                     silent[n]['told'] = True
         # after a failure, tomorrow rather than next week
-        again = DAY if silent or False in sent else self.interval
+        unread = any(told.get(i['name'], {}).get('unread') and now - told[i['name']].get('at', now) < 7 * DAY for i in due)
+        again = DAY if silent or unread or False in sent else self.interval
         self.save(self.state_file, {'next': now + again, 'told': told, 'silent': silent})
         return items
 
@@ -1294,6 +1433,7 @@ def main():
     except OSError:
         print('Could not read %s. Say where your weewx.conf is with --config.' % a.config)
         return 1
+    config['config_path'] = os.path.abspath(a.config)
     config['WEEWX_ROOT'] = os.path.join(os.path.dirname(os.path.abspath(a.config)),
                                         os.path.expanduser(str(config.get('WEEWX_ROOT') or '')))
     version = weewx.__version__ if weewx else None
@@ -1314,7 +1454,7 @@ def main():
     except PermissionError:
         print('Not allowed to save the settings. Run it again with sudo.')
         return 1
-    print('\n'.join(report(checker.look())))
+    print('\n'.join(report(checker.look(), checker.here)))
     return 0
 
 

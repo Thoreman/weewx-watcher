@@ -107,12 +107,64 @@ def item(**over):
                  'used': True, 'about': 'Upload <data>', 'state': u.UPDATE}, **over)
 
 
+PACKAGE, PIP = '/usr/share/weewx/weewx/__init__.py', '/home/sam/my env/lib/python3.13/site-packages/weewx/__init__.py'
+SYSTEMD = ['/run/systemd/system', '/usr/lib/systemd/system/weewx.service']
+
+
+def there(*files, module=PACKAGE, config=None, python='/usr/bin/python3', cgroup=None):
+    return u.place(config, module, python, lambda p: p in files, lambda p: cgroup)
+
+
 def test_commands():
-    assert u.command(item(), True) == ('sudo weectl extension install https://a.zip', None)
-    assert u.command(item(), False)[0] == 'weectl extension install https://a.zip'
+    debian = there('/var/lib/dpkg/info/weewx.list', '/usr/bin/dnf', *SYSTEMD)
+    assert u.command(item(), debian) == ('sudo weectl extension install https://a.zip', None)
     for over in ({'note': 'custom code'}, {'by_hand': True}, {'archive': None}):
-        assert u.command(item(**over), True)[0] is None
-    assert u.command(item(name='WeeWX'), False)[0] == 'pip install --upgrade weewx'
+        assert u.command(item(**over), debian)[0] is None
+
+
+@pytest.mark.parametrize('files, want', [
+    (['/var/lib/dpkg/info/weewx.list', '/usr/bin/dnf'], 'sudo apt update && sudo apt install --only-upgrade weewx'),
+    (['/usr/bin/dnf', '/usr/bin/yum'], 'sudo dnf upgrade weewx'), (['/usr/bin/yum'], 'sudo yum update weewx'),
+    (['/usr/bin/zypper', '/usr/bin/dnf'], 'sudo zypper update weewx')])
+def test_each_package_system(files, want):
+    assert u.command(item(name='WeeWX'), there(*files))[0] == want
+
+
+def test_pip_works_without_its_environment():
+    here = there('/home/sam/my env/bin/weectl', module=PIP, python='/home/sam/my env/bin/python3')
+    assert u.command(item(), here)[0] == "'/home/sam/my env/bin/weectl' extension install https://a.zip"
+    assert u.command(item(name='WeeWX'), here)[0] == "'/home/sam/my env/bin/python3' -m pip install --upgrade weewx"
+
+
+def test_a_copy_from_git():
+    here = there('/home/sam/weewx/src/weectl.py', module='/home/sam/weewx/src/weewx/__init__.py')
+    assert u.command(item(), here)[0] == '/usr/bin/python3 /home/sam/weewx/src/weectl.py extension install https://a.zip'
+    assert u.command(item(name='WeeWX'), here)[0] is None
+
+
+def test_another_weewx_conf_is_named():
+    assert u.command(item(), there(config='/etc/weewx/weewx.conf'))[0].endswith('a.zip')
+    assert u.command(item(), there(config='/etc/weewx/my two.conf'))[0].endswith("a.zip --config='/etc/weewx/my two.conf'")
+
+
+@pytest.mark.parametrize('files, cgroup, want', [
+    (SYSTEMD, None, 'sudo systemctl restart weewx'), (SYSTEMD[:1], None, None), ([], None, None),
+    (SYSTEMD, '0::/system.slice/weewx.service\n', 'sudo systemctl restart weewx'),
+    (SYSTEMD, '0::/system.slice/system-weewx.slice/weewx@two.service\n', 'sudo systemctl restart weewx@two'),
+    (SYSTEMD, '0::/system.slice/cron.service\n', 'sudo systemctl restart weewx'),
+    (['/etc/init.d/weewx'], None, 'sudo /etc/init.d/weewx stop\nsudo /etc/init.d/weewx start'),
+    (['/.dockerenv'] + SYSTEMD, None, None)])
+def test_how_to_restart(files, cgroup, want):
+    here = there(*files, cgroup=cgroup)
+    assert here['restart'] == want
+    text = u.messages([item()], here=here)[0]
+    assert (want in text) if want else ('afterwards.' in text and 'systemctl' not in text)
+
+
+def test_a_container_wants_a_newer_image():
+    here = there('/.dockerenv', module=PIP)
+    assert u.command(item(name='WeeWX'), here)[0] is None and 'image' in u.command(item(name='WeeWX'), here)[1]
+    assert 'container is made again' in u.messages([item()], here=here)[0]
 
 
 def test_messages_are_escaped_and_split():
@@ -832,3 +884,130 @@ def test_setup_before_weewx_has_ever_run(tmp_path):
     c = u.Checker({'WEEWX_ROOT': str(tmp_path)}, str(tmp_path / 'user'), '5.6.0')
     c.save(c.way_file('ntfy'), {'topic': 'T'})
     assert c.ways() == {'ntfy': {'topic': 'T'}}
+
+
+# ---- release notes -----------------------------------------------------------
+
+@pytest.mark.parametrize('notes, want', [
+    ("## What's Changed\r\n* Norwegian by @a in https://github.com/x/y/pull/1\r\n\r\n## New Contributors\r\n* @a made it\r\n\r\n"
+     "**Full Changelog**: https://github.com/x/y/compare/1...2", '- Norwegian'),
+    ('# weewx-x 4.2\n\n**Two fixes,\nand more.**  See [the page](https://e.org).', 'Two fixes, and more. See the page.'),
+    ('Fixes:\n- one\n  goes on\n- [x-1.zip](https://e.org)\n```\nrm -rf /\n```\n1. two', '- one goes on\n- two'),
+    ('```weectl x```\n- Fixed a bug', '- Fixed a bug'), ('* [Fix crash](https://g/1)\n* [#12](https://g/2)', '- Fix crash'),
+    ('## Installer fixes\n- keeps config\n## Installation\n- unzip it', '- keeps config'), ('## Thanks to Bob, rain works\n- fix a\n## Thanks\n- Bob', '- fix a'),
+    ('## Distributions\n* [a](https://e.org) or b\n## Changes\nInitial release', 'Initial release'), ('Do it:\n```\nnever closed', ''), ('<img src="x">\n<!-- hidden -->\u202eodd\x07', 'odd'), (None, ''), ('', '')])
+def test_gist(notes, want):
+    assert u.gist(notes) == want
+
+
+def test_gist_stays_short():
+    for notes in ('word ' * 5000, '- point number one\n' * 500, 'x' * 9000):
+        assert len(u.gist(notes)) < 300 and u.gist(notes).endswith('…') and '\n\n' not in u.gist(notes)
+
+
+def release(tag, body='', **over):
+    return dict({'tag_name': tag, 'body': body}, **over)
+
+
+def test_security_in_a_version_that_was_skipped():
+    get = web({GH + 'me/x/releases/latest': release('v1.3'), RAW + 'me/x/v1.3/install.py': b'X(version="1.3")',
+               GH + 'me/x/releases?per_page=100&page=1': [
+                   release('v1.4b1', 'security', prerelease=True), release('v1.3', '- Faster <b>maps</b>'),
+                   release('v1.2', 'Fixes CVE-2026-1234'), release('v1.1', 'old security news')]})
+    i, = u.check([item(name='x', version='1.1', source='github:me/x')], get)
+    assert i['gist'] == '- Faster maps' and i['security'] == ['1.2']
+    assert any('mention security (1.2)' in line for line in u.report([i]))
+    one, = u.messages([item(name='plain'), i])
+    assert one.index('<b>x</b>') < one.index('<b>plain</b>') and 'mention security (1.2)' in one and 'Not every author' not in one
+
+
+def test_without_notes_the_update_is_still_told():
+    get = web({GH + 'me/x/releases/latest': release('v1.3'), RAW + 'me/x/v1.3/install.py': b'X(version="1.3")',
+               GH + 'me/x/releases?per_page=100&page=1': OSError('down')})
+    i, = u.check([item(name='x', version='1.1', source='github:me/x')], get)
+    assert i['state'] == u.UPDATE and i['unread'] and 'could not be read' in u.messages([i])[0]
+    assert any('could not be read' in line for line in u.report([i]))
+
+
+def test_no_extra_question_when_up_to_date():
+    get = web({GH + 'me/x/releases/latest': release('v1.3'), RAW + 'me/x/v1.3/install.py': b'X(version="1.3")'})
+    u.check([item(name='x', version='1.3', source='github:me/x')], get)
+    assert not any('per_page' in a for a, _ in get.asked)
+
+
+def test_notes_cannot_break_a_message():
+    one, = u.messages([item(gist='</pre><b>& "x"', security=[])])
+    assert '&lt;/pre&gt;&lt;b&gt;&amp;' in one
+
+
+NOTES = GH + 'me/x/releases?per_page=100&page=%d'
+X = {GH + 'me/x/releases/latest': release('v1.3'), RAW + 'me/x/v1.3/install.py': b'X(version="1.3")'}
+
+
+def test_security_before_a_version_that_is_only_a_tag():
+    get = web(dict(X, **{GH + 'me/x/releases/latest': release('v1.2'), NOTES % 1: [release('v1.2', 'Fixes CVE-2026-1')],
+                         'https://github.com/me/x.git/info/refs?service=git-upload-pack': b'a refs/tags/v1.2\nb refs/tags/v1.3\n'}))
+    i, = u.check([item(name='x', version='1.1', source='github:me/x')], get)
+    assert i['latest'] == '1.3' and i['security'] == ['1.2'] and not i['gist']
+
+
+def test_security_a_long_way_back():
+    many = [release('v1.3')] + [release('v1.2.%d' % n) for n in range(150, 0, -1)] + [release('v1.1', 'a security fix'), release('v1.0', 'security')]
+    get = web(dict(X, **{NOTES % 1: many[:100], NOTES % 2: many[100:]}))
+    i, = u.check([item(name='x', version='1.0', source='github:me/x')], get)
+    assert i['security'] == ['1.1']
+    get = web(dict(X, **{NOTES % 1: many[:100]}))
+    u.check([item(name='x', version='1.2.140', source='github:me/x')], get)
+    assert not any('page=2' in a for a, _ in get.asked)          # and no further than needed
+
+
+@pytest.mark.parametrize('text, want', [
+    ('a remote code execution bug', True), ('denial of service', True), ('SQL-injection', True), ('path-traversal', True), ('__Security fix__', True),
+    ('insecure default', True), ('GHSA-abcd-1234', True), ('XSS', True), ('secure8 force', False), ('source code', False), ('logs without having to use any privilege escalation', False), ('a cross on the map', False)])
+def test_words_for_security(text, want):
+    assert bool(u.SECURITY.search(text)) == want
+
+
+@pytest.mark.parametrize('body, again', [('Fixes CVE-2026-1', True), ('Faster', False)])
+def test_notes_that_could_not_be_read_are_looked_at_again(tmp_path, monkeypatch, body, again):
+    os.makedirs(str(tmp_path / 'archive'))
+    now, sent, works = [1e9], [], [True]
+    p = dict(X, **{NOTES % 1: urllib.error.HTTPError('x', 403, 'limit', {}, None)})
+    c = u.Checker({'WEEWX_ROOT': str(tmp_path)}, str(tmp_path / 'user'), '5.6.0', web(p), lambda: now[0])
+    monkeypatch.setattr(c, 'look', lambda: u.check([item(name='x', version='1.1', source='github:me/x')], c.get))
+    monkeypatch.setattr(c, 'send', lambda texts: works[0] and (sent.append(texts[0]) or True))
+    c.run()
+    assert len(sent) == 1 and 'could not be read' in sent[0]
+    now[0] += u.DAY
+    assert c.due()
+    p[NOTES % 1] = [release('v1.3', body)]
+    works[0] = False                        # this message fails, so it is sent the day after
+    c.run()
+    works[0] = True
+    now[0] += u.DAY
+    if again:
+        assert c.due()
+    c.run()
+    c.run()
+    assert len(sent) == 1 + again and (not again or 'Security mentioned' in sent[1] and 'mention security (1.3)' in sent[1])
+    now[0] += u.DAY
+    assert not c.due()
+
+
+def test_unreadable_notes_do_not_mean_daily_checks_for_ever(tmp_path, monkeypatch):
+    os.makedirs(str(tmp_path / 'archive'))
+    now = [1e9]
+    c = u.Checker({'WEEWX_ROOT': str(tmp_path)}, str(tmp_path / 'user'), '5.6.0', web(dict(X, **{NOTES % 1: b'<html>'})), lambda: now[0])
+    monkeypatch.setattr(c, 'look', lambda: u.check([item(name='x', version='1.1', source='github:me/x')], c.get))
+    monkeypatch.setattr(c, 'send', lambda texts: True)
+    c.run()
+    now[0] += 8 * u.DAY
+    c.run()
+    now[0] += 2 * u.DAY
+    assert not c.due()
+
+
+def test_pip_always_names_weewx_conf():
+    conf = os.path.expanduser('~/weewx-data/weewx.conf')
+    here = there('/home/sam/my env/bin/weectl', module=PIP, python='/home/sam/my env/bin/python3', config=conf)
+    assert '--config=' in u.command(item(), here)[0]

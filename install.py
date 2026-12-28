@@ -11,7 +11,7 @@ def loader():
 class WatcherInstaller(ExtensionInstaller):
     def __init__(self):
         super().__init__(
-            version='0.5.0',
+            version='0.5.1',
             name='watcher',
             description='Says when WeeWX or an extension has a newer version or keeps failing.',
             author='Thoreman',

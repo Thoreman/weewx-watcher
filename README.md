@@ -31,8 +31,10 @@ AI is making it quicker and easier to find and attack weaknesses in software, so
 date matters more than it used to. That includes WeeWX extensions, but nothing tells you when one has a
 newer version. Some extensions and skins are also updated often, and it is easy to miss a new version.
 
-Watcher only knows that there is a newer version, not whether it fixes a security problem. It does not look
-for weaknesses itself, so the release notes are still worth reading.
+If an author publishes release notes on GitHub, the message shows the start of them. It also says so when
+the notes of any version you have missed mention security, and if it cannot read them it looks again the
+next day. Watcher only repeats what the author wrote: it does not look for weaknesses itself, and not every
+author says when an update fixes one.
 
 ## Install
 
@@ -196,6 +198,9 @@ To see what Watcher logged, on most systems:
 
 ## How it decides
 
+- The commands suit how WeeWX was installed: `apt`, `dnf`, `yum` or `zypper` for a package, or pip in WeeWX's
+  own environment. If it does not know how WeeWX is restarted on your system, it just says to restart it.
+  In a container such as Docker it says to use a newer image. Not yet tried on a Mac.
 - It finds where an extension is published from, in order: your `[[extensions]]`, the extension's own
   `UPDATE_SOURCE`, the list built into Watcher, and a GitHub link in its installer if there is only one.
   The built-in list covers WeeWX and 89 extensions.
