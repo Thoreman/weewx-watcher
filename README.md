@@ -203,7 +203,7 @@ To see what Watcher logged, on most systems:
   In a container such as Docker it says to use a newer image. Not yet tried on a Mac.
 - It finds where an extension is published from, in order: your `[[extensions]]`, the extension's own
   `UPDATE_SOURCE`, the list built into Watcher, and a GitHub link in its installer if there is only one.
-  The built-in list covers WeeWX and 89 extensions.
+  The built-in list covers WeeWX and 95 extensions.
 - Files copied into `bin/user` by hand are listed, as WeeWX has no record of them.
 - Installers are read as text, never run.
 - The latest version is the highest release or tag on GitHub. If there are no releases, the version in
