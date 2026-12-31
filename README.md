@@ -104,14 +104,24 @@ without saying so, so check that the test message arrives.
 ## GitHub token
 
 Optional. GitHub allows 60 requests an hour from one internet address, shared by everything behind it, and
-Watcher uses at least one for each extension. With a token it allows 5000:
+Watcher uses at least one for each extension. With a token it allows 5000.
 
-    sudo python3 /etc/weewx/bin/user/watcher.py --setup github
+Make one just for Watcher, so that you can remove it without affecting anything else. You need a free GitHub
+account.
 
-Make a fine-grained token on GitHub under Settings, Developer settings, Personal access tokens. Public
-repositories only is enough, without other permissions. There is no need to restart WeeWX. If the token
-expires, Watcher says so in the log and goes on without it. To stop using it, delete `watcher-github.json`
-from your database folder.
+1. Open [New fine-grained personal access token](https://github.com/settings/personal-access-tokens/new). It is
+   also in GitHub's Settings, under Developer settings, Personal access tokens, Fine-grained tokens.
+2. Give it a name you will recognise, such as `weewx-watcher`, and choose when it expires.
+3. Under **Repository access**, choose **Public repositories**. Add nothing under **Permissions**. The token can
+   then only read what is already public, and cannot change anything.
+4. Click **Generate token** and copy it, as GitHub shows it only once.
+5. Paste it when this asks for it. It is not shown, and is saved only if GitHub accepts it:
+
+       sudo python3 /etc/weewx/bin/user/watcher.py --setup github
+
+There is no need to restart WeeWX. If the token expires, Watcher says so in the log and goes on without it.
+Make a new one and run the same command again. To stop using it, delete `watcher-github.json` from your
+database folder, and the token itself on GitHub.
 
 ## Errors
 
